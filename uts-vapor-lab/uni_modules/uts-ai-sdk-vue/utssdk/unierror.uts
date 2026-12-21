@@ -1,0 +1,17 @@
+/**
+ * 错误码定义（遵循 uni 错误规范，以 90 开头；905 段归 uts-ai-sdk，906 段归本包）
+ */
+export type UtsAiSdkVueErrorCode = 9060001 | 9060002 | 9060003 | 9060004
+
+/** 网络请求失败（连接失败、超时、断开） */
+export const ERR_NETWORK: number = 9060001
+/** HTTP 状态码非 2xx */
+export const ERR_HTTP_STATUS: number = 9060002
+/** 流协议解析失败 */
+export const ERR_PARSE: number = 9060003
+/** 请求被取消（stop） */
+export const ERR_CANCEL: number = 9060004
+
+export interface ChatStreamFail extends IUniError {
+    errCode: UtsAiSdkVueErrorCode
+}

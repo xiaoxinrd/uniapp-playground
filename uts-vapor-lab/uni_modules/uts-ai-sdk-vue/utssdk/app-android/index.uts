@@ -1,0 +1,190 @@
+/**
+ * app-android 平台实现：HttpURLConnection + 后台线程消费 SSE，
+ * 协议负载经主线程 Handler 派发给 js 侧（蒸汽模式页面运行于 js 引擎）。
+ * 与 uts-ai-sdk 的差异：本实现是「哑传输」——只做网络 + SSE 分帧 + 中断，
+ * 不含任何消息状态机（状态机由 @ai-sdk 的 Chat 类在 js 层完成）。
+ */
+import HttpURLConnection from 'java.net.HttpURLConnection'
+import URL from 'java.net.URL'
+import Thread from 'java.lang.Thread'
+import BufferedReader from 'java.io.BufferedReader'
+import InputStreamReader from 'java.io.InputStreamReader'
+import Handler from 'android.os.Handler'
+import Looper from 'android.os.Looper'
+import { ChatStreamListener, STREAM_EVENT_PAYLOAD, STREAM_EVENT_DONE, STREAM_EVENT_ERROR, StartChatStream, StopChatStream } from '../interface.uts'
+import { SseLineParser } from '../core/stream-parser.uts'
+import { ERR_HTTP_STATUS, ERR_NETWORK } from '../unierror.uts'
+
+/** JSON 字符串转义（事件对象构造用，行为跨目标一致） */
+function jsonEscape(s: string): string {
+    let out = ''
+    for (let i = 0; i < s.length; i++) {
+        const c = s.charAt(i)
+        if (c == '"') {
+            out = out + '\\"'
+        } else if (c == '\\') {
+            out = out + '\\\\'
+        } else if (c == '\n') {
+            out = out + '\\n'
+        } else if (c == '\r') {
+            out = out + '\\r'
+        } else if (c == '\t') {
+            out = out + '\\t'
+        } else {
+            out = out + c
+        }
+    }
+    return out
+}
+
+function payloadEvent(payload: string): UTSJSONObject {
+    const ev = JSON.parseObject('{"type":"' + STREAM_EVENT_PAYLOAD + '","payload":"' + jsonEscape(payload) + '"}')
+    if (ev != null) {
+        return ev
+    }
+    return JSON.parseObject('{"type":"payload","payload":""}') as UTSJSONObject
+}
+
+function doneEvent(): UTSJSONObject {
+    return JSON.parseObject('{"type":"' + STREAM_EVENT_DONE + '"}') as UTSJSONObject
+}
+
+function errorEvent(code: number, message: string): UTSJSONObject {
+    const ev = JSON.parseObject('{"type":"' + STREAM_EVENT_ERROR + '","code":' + code.toString() + ',"message":"' + jsonEscape(message) + '"}')
+    if (ev != null) {
+        return ev
+    }
+    return JSON.parseObject('{"type":"error","code":0,"message":"unknown"}') as UTSJSONObject
+}
+
+class AndroidStreamState {
+    id: string
+    conn: HttpURLConnection | null = null
+    stopped: boolean = false
+    // stopped / conn 在后台线程写入、主线程读取，v0.1 不做 volatile 处理（引用替换，实际影响可忽略）
+
+    constructor(id: string) {
+        this.id = id
+    }
+}
+
+let streamSeq: number = 0
+const streams: Map<string, AndroidStreamState> = new Map<string, AndroidStreamState>()
+const mainHandler: Handler = new Handler(Looper.getMainLooper())
+
+export const startChatStream: StartChatStream = function (options: UTSJSONObject, listener: ChatStreamListener): string {
+    streamSeq++
+    const id = 'android-' + streamSeq.toString()
+    const api = options.getString('api')
+    if (api == null) {
+        listener(errorEvent(ERR_NETWORK, 'options.api 缺失'))
+        return id
+    }
+    const body = options.getString('body')
+    if (body == null) {
+        listener(errorEvent(ERR_NETWORK, 'options.body 缺失'))
+        return id
+    }
+    const extraHeaders = options.getJSON('headers')
+    const state = new AndroidStreamState(id)
+    streams.set(id, state)
+    new Thread(() => {
+        readStream(state, api, extraHeaders, body, listener)
+    }).start()
+    return id
+}
+
+export const stopChatStream: StopChatStream = function (streamId: string): void {
+    const state = streams.get(streamId)
+    if (state != null) {
+        state.stopped = true
+        const c = state.conn
+        if (c != null) {
+            try {
+                c.disconnect()
+            } catch (e) {
+                // 忽略断开时的异常
+            }
+        }
+    }
+}
+
+function readStream(
+    state: AndroidStreamState,
+    api: string,
+    extraHeaders: UTSJSONObject | null,
+    body: string,
+    listener: ChatStreamListener
+): void {
+    try {
+        const url = new URL(api)
+        const conn = url.openConnection() as HttpURLConnection
+        state.conn = conn
+        conn.setRequestMethod('POST')
+        conn.setConnectTimeout(15000)
+        // 读流超时 30s：SSE 分片间隔远小于此值；隧道/网络异常断开时避免 readLine 无限阻塞
+        conn.setReadTimeout(30000)
+        conn.setDoOutput(true)
+        conn.setRequestProperty('Content-Type', 'application/json')
+        conn.setRequestProperty('Accept', 'text/event-stream')
+        if (extraHeaders != null) {
+            extraHeaders.toMap().forEach((v: any | null, k: string) => {
+                if (v != null) {
+                    conn.setRequestProperty(k, v.toString())
+                }
+            })
+        }
+
+        const os = conn.getOutputStream()
+        os.write(body.toByteArray())
+        os.flush()
+        os.close()
+
+        const code = conn.getResponseCode()
+        if (code < 200 || code >= 300) {
+            postToMain(listener, errorEvent(ERR_HTTP_STATUS, 'HTTP 状态码异常：' + code.toString()))
+            return
+        }
+
+        const parser = new SseLineParser()
+        const reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), 'UTF-8'))
+        while (true) {
+            if (state.stopped) {
+                break
+            }
+            const line = reader.readLine()
+            if (line == null) {
+                break
+            }
+            if (line.startsWith('data:')) {
+                let payload = line.substring(5)
+                if (payload.startsWith(' ')) {
+                    payload = payload.substring(1)
+                }
+                const p = payload
+                postToMain(listener, payloadEvent(p))
+            }
+            // 其他 SSE 字段（event: / id: / retry: / 注释行）忽略
+        }
+        reader.close()
+        const rest = parser.flush()
+        for (let i = 0; i < rest.length; i++) {
+            postToMain(listener, payloadEvent(rest[i]))
+        }
+        postToMain(listener, doneEvent())
+    } catch (e) {
+        const em = e.message
+        const message = em != null ? em : '连接失败或已中断'
+        if (state.stopped) {
+            postToMain(listener, doneEvent())
+        } else {
+            postToMain(listener, errorEvent(ERR_NETWORK, '网络请求失败：' + message))
+        }
+    }
+}
+
+function postToMain(listener: ChatStreamListener, event: UTSJSONObject): void {
+    mainHandler.post(() => {
+        listener(event)
+    })
+}

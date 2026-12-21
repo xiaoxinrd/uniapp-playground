@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <script>
+      var coverSupport = 'CSS' in window && typeof CSS.supports === 'function' &&
+        (CSS.supports('top: env(a)') || CSS.supports('top: constant(a)'))
+      document.write(
+        '<meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0' +
+        (coverSupport ? ', viewport-fit=cover' : '') + '" />')
+    </script>
+    <title>uts-vapor-lab</title>
+    <script>
+      window.__errs = []
+      window.addEventListener('error', function (e) {
+        var m = String((e && e.message) || e)
+        if (e && e.error && e.error.stack) m += ' :: ' + String(e.error.stack).slice(0, 500)
+        window.__errs.push(m)
+        var o = document.createElement('pre')
+        o.id = 'boot-err'
+        o.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99999;background:#fff0f0;color:#c00;font-size:11px;white-space:pre-wrap;max-height:40vh;overflow:auto;margin:0;padding:8px'
+        o.textContent = m
+        document.body && document.body.appendChild(o)
+      })
+      window.addEventListener('unhandledrejection', function (e) {
+        window.__errs.push('rejection:' + String(e.reason))
+      })
+    </script>
+    <!--preload-links-->
+    <!--app-context-->
+  </head>
+  <body>
+    <div id="app"><!--app-html--></div>
+    <script type="module" src="/main"></script>
+  </body>
+</html>

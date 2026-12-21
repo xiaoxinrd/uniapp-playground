@@ -1,0 +1,29 @@
+/**
+ * uts-ai-sdk 跨平台入口
+ *
+ * 页面引入方式（只能引入到插件根目录）：
+ *   import { createChat } from '@/uni_modules/uts-ai-sdk'
+ * 响应式封装（推荐页面直接使用）：
+ *   import { useChat } from '@/uni_modules/uts-ai-sdk/composables/useChat.uts'
+ *
+ * 当前支持平台：web(H5)、app-android；iOS / 鸿蒙尚未实现。
+ */
+import { CreateChat, ChatOptions, ChatSession } from './interface.uts'
+
+// #ifdef WEB
+import { createChat as createChatWeb } from './web/index.uts'
+// #endif
+
+// #ifdef APP-ANDROID
+import { createChat as createChatAndroid } from './app-android/index.uts'
+// #endif
+
+export const createChat: CreateChat = function (options: ChatOptions): ChatSession {
+    // #ifdef WEB
+    return createChatWeb(options)
+    // #endif
+
+    // #ifdef APP-ANDROID
+    return createChatAndroid(options)
+    // #endif
+}

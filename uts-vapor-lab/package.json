@@ -1,0 +1,14 @@
+{
+  "name": "uts-vapor-lab",
+  "version": "0.1.0",
+  "private": true,
+  "description": "uni-app x 蒸汽模式 UTS 插件开发与测试工程",
+  "dependencies": {
+    "@ai-sdk/vue": "^2.0.0",
+    "ai": "^5.0.0",
+    "web-streams-polyfill": "^4.0.0"
+  },
+  "scripts": {
+    "postinstall": "node shims/patch-oidc.mjs"
+  }
+}

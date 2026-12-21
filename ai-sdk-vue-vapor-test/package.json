@@ -1,0 +1,11 @@
+{
+  "name": "ai-sdk-vue-vapor-test",
+  "version": "1.0.0",
+  "private": true,
+  "description": "@ai-sdk/vue 在 uni-app x 蒸汽模式（Vapor）下的兼容性验证",
+  "dependencies": {
+    "@ai-sdk/vue": "4.0.204",
+    "ai": "7.1.14",
+    "web-streams-polyfill": "^4.5.1"
+  }
+}

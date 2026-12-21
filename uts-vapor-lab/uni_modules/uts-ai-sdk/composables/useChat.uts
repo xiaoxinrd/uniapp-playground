@@ -1,0 +1,135 @@
+/**
+ * useChat —— @ai-sdk/vue v5 useChat 的 uni-app x 蒸汽模式等价封装
+ *
+ * 将 UTS 插件回调式的 ChatSession 包装为 vue 响应式状态。
+ * 蒸汽模式下页面运行在 js 引擎，本文件作为 uts/ts 模块编译，双端通用。
+ *
+ * 用法（uvue 页面，蒸汽模式组合式 API，注意返回对象整体持有、不解构）：
+ *   import { useChat } from '@/uni_modules/uts-ai-sdk/composables/useChat.uts'
+ *   const chat = useChat({ api: 'mock', id: '', headers: null, body: null, initialMessages: null, onError: null })
+ *   // 模板中绑定 chat.state.messages / chat.state.status，调用 chat.send(text)
+ */
+import { reactive } from 'vue'
+import { createChat } from '@/uni_modules/uts-ai-sdk'
+
+export type ChatStatus = 'ready' | 'submitted' | 'streaming' | 'error'
+
+/** 消息部件（与插件 UIMessagePart 结构一致） */
+export interface ChatMessagePart {
+    type: string
+    text: string
+}
+
+/** UI 消息（与插件 UIMessage 结构一致） */
+export interface ChatMessage {
+    id: string
+    role: string
+    parts: Array<ChatMessagePart>
+}
+
+/** 错误摘要 */
+export interface ChatErrorInfo {
+    code: number
+    message: string
+}
+
+/** useChat 选项（对齐 @ai-sdk/vue UseChatOptions 的核心字段） */
+export interface UseChatOptions {
+    /**
+     * 服务端端点，返回 AI SDK v5 UI Message Stream（SSE）
+     * 传 'mock' 使用插件内置离线模拟
+     */
+    api: string
+    /** 会话 id，留空自动生成 */
+    id: string
+    /** 额外请求头，如 { "Authorization": "Bearer xxx" }；不需要传 null */
+    headers: UTSJSONObject | null
+    /** 额外请求体字段（顶层合并），如 { "model": "gpt-4o" }；不需要传 null */
+    body: UTSJSONObject | null
+    /** 初始消息（历史会话恢复）；不需要传 null */
+    initialMessages: Array<ChatMessage> | null
+    /** 错误回调；不需要传 null */
+    onError: ((code: number, message: string) => void) | null
+}
+
+/** 响应式会话状态 */
+export interface ChatState {
+    messages: Array<ChatMessage>
+    status: ChatStatus
+    error: ChatErrorInfo | null
+}
+
+/** useChat 返回的控制器（组合式页面直接整体持有，UTS 不支持解构） */
+export interface ChatController {
+    /** 会话 id */
+    sessionId: string
+    /** 响应式状态：模板中绑定 chat.state.messages 等 */
+    state: ChatState
+    /** 发送一条 user 消息 */
+    send: (text: string) => void
+    /** 中断当前流式输出 */
+    stop: () => void
+    /** 重新生成最后一条回复 */
+    regenerate: () => void
+    /** 清空会话 */
+    clear: () => void
+}
+
+export function useChat(options: UseChatOptions): ChatController {
+    const state: ChatState = reactive({
+        messages: new Array<ChatMessage>(),
+        status: 'ready',
+        error: null
+    } as ChatState)
+
+    const session = createChat({
+        id: options.id,
+        transport: {
+            api: options.api,
+            headers: options.headers,
+            body: options.body
+        },
+        initialMessages: options.initialMessages
+    })
+
+    session.onStateChange((event): void => {
+        state.messages = event.messages
+        state.status = event.status
+        state.error = event.error
+        if (event.error != null && options.onError != null) {
+            options.onError(event.error.code, event.error.message)
+        }
+    })
+
+    const canSend = (): boolean => {
+        return state.status == 'ready' || state.status == 'error'
+    }
+
+    const controller: ChatController = {
+        sessionId: session.getId(),
+        state: state,
+        send: (text: string): void => {
+            const t = text.trim()
+            if (t.length == 0) {
+                return
+            }
+            if (!canSend()) {
+                return
+            }
+            session.sendMessage(t)
+        },
+        stop: (): void => {
+            session.stop()
+        },
+        regenerate: (): void => {
+            if (!canSend()) {
+                return
+            }
+            session.regenerate()
+        },
+        clear: (): void => {
+            session.clear()
+        }
+    }
+    return controller
+}

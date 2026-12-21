@@ -1,0 +1,141 @@
+/**
+ * web 平台实现：浏览器原生 fetch + ReadableStream
+ *
+ * 和 app-android 实现保持同一套接口（openStream / drainStream / ...），
+ * 上层 lib/transport.ts 就不需要再判断平台了。
+ *
+ * 浏览器里 fetch 的 body 本身就是可读流，这里直接 getReader() 增量解码，
+ * 仍然沿用「UTS 累积文本 + JS 定时取」的模型，避免写第二套消费逻辑。
+ */
+
+import {
+  OpenStreamOptions,
+  OpenStream,
+  DrainStream,
+  StreamStatusCode,
+  StreamHttpStatus,
+  StreamErrorText,
+  CloseStream
+} from '../interface.uts'
+
+class StreamState {
+  key : number
+  /** 0 进行中 1 结束 2 出错 */
+  status : number = 0
+  httpStatus : number = 0
+  errorText : string = ''
+  /** 尚未被 JS 取走的文本 */
+  text : string = ''
+  abort : AbortController | null = null
+
+  constructor(key : number) {
+    this.key = key
+  }
+}
+
+let seq : number = 0
+const states : Array<StreamState> = []
+
+const getState = (id : number) : StreamState | null => {
+  const idx = id - 1
+  if (idx < 0 || idx >= states.length) return null
+  return states[idx]
+}
+
+export const openStream : OpenStream = (options : OpenStreamOptions) : number => {
+  seq = seq + 1
+  const id = seq
+  const state = new StreamState(id)
+  states.push(state)
+
+  const controller = new AbortController()
+  state.abort = controller
+
+  const header = options.header ?? {}
+
+  fetch(options.url, {
+    method: 'POST',
+    headers: header,
+    body: options.data ?? '',
+    signal: controller.signal
+  })
+    .then((res : Response) => {
+      state.httpStatus = res.status
+      if (res.status >= 400) {
+        state.status = 2
+        state.errorText = 'HTTP ' + res.status.toString()
+        return
+      }
+      const body = res.body
+      if (body == null) {
+        state.status = 2
+        state.errorText = '响应没有可读流（当前环境不支持流式响应）'
+        return
+      }
+      const reader = body.getReader()
+      const decoder = new TextDecoder()
+      const pump = () : void => {
+        reader
+          .read()
+          .then((r) => {
+            if (r.done) {
+              state.text = state.text + decoder.decode()
+              state.status = 1
+              return
+            }
+            state.text = state.text + decoder.decode(r.value, { stream: true })
+            pump()
+          })
+          .catch((e : any) => {
+            state.status = 2
+            state.errorText = e != null && e.message != null ? e.message : String(e)
+          })
+      }
+      pump()
+    })
+    .catch((e : any) => {
+      if (state.status != 0) return
+      state.status = 2
+      state.errorText = e != null && e.message != null ? e.message : String(e)
+    })
+
+  return id
+}
+
+export const drainStream : DrainStream = (id : number) : string => {
+  const state = getState(id)
+  if (state == null) return ''
+  const text = state.text
+  state.text = ''
+  return text
+}
+
+export const streamStatusCode : StreamStatusCode = (id : number) : number => {
+  const state = getState(id)
+  if (state == null) return -1
+  return state.status
+}
+
+export const streamHttpStatus : StreamHttpStatus = (id : number) : number => {
+  const state = getState(id)
+  if (state == null) return 0
+  return state.httpStatus
+}
+
+export const streamErrorText : StreamErrorText = (id : number) : string => {
+  const state = getState(id)
+  if (state == null) return ''
+  return state.errorText
+}
+
+export const closeStream : CloseStream = (id : number) : void => {
+  const state = getState(id)
+  if (state == null) return
+  if (state.status == 0) {
+    state.status = 1
+  }
+  const abort = state.abort
+  if (abort != null) {
+    abort.abort()
+  }
+}

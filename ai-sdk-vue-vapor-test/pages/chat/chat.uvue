@@ -1,0 +1,353 @@
+<script setup lang="ts">
+	import { ref } from 'vue'
+	import '../../utils/pre'
+	import '../../utils/streams'
+	import { UniRequestChatTransport } from '../../utils/uni-chat-transport'
+	import { useChat } from '@ai-sdk/vue'
+	import { tool, jsonSchema, lastAssistantMessageIsCompleteWithToolCalls } from 'ai'
+
+	const logs = ref<string[]>([])
+	const view = ref<string[]>([])
+	const pass = ref(0)
+	const fail = ref(0)
+
+	function log(s: string) {
+		logs.value.push(s)
+		console.log('[E2E] ' + s)
+	}
+
+	function check(name: string, ok: boolean, extra: string) {
+		if (ok) {
+			pass.value++
+			log('PASS | ' + name + ' | ' + extra)
+		} else {
+			fail.value++
+			log('FAIL | ' + name + ' | ' + extra)
+		}
+	}
+
+	function sleep(ms: number) {
+		return new Promise((resolve) => setTimeout(resolve, ms))
+	}
+
+	const API = 'http://127.0.0.1:8799/api/chat'
+	const transport = new UniRequestChatTransport({ api: API })
+	const chat: any = useChat({
+		transport: transport,
+		onError: (e: any) => {
+			log('onError: ' + (e && e.message ? e.message : String(e)))
+		}
+	})
+
+	// 第二个实例：客户端工具执行闭环（tools + onToolCall + addToolOutput + 自动续发）
+	const transport2 = new UniRequestChatTransport({ api: API })
+	const chat2: any = useChat({
+		transport: transport2,
+		tools: {
+			getWeather: tool({
+				description: '查询城市天气',
+				inputSchema: jsonSchema({
+					type: 'object',
+					properties: { city: { type: 'string' } },
+					required: ['city']
+				} as any)
+			} as any)
+		} as any,
+		onToolCall: (arg: any) => {
+			const tc = arg.toolCall
+			log('onToolCall 触发: ' + tc.toolName + ' input=' + JSON.stringify(tc.input))
+			chat2.addToolOutput({
+				tool: 'getWeather',
+				toolCallId: tc.toolCallId,
+				output: { city: '成都', temp: 30 }
+			} as any)
+		},
+		sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithToolCalls,
+		onError: (e: any) => {
+			log('chat2 onError: ' + (e && e.message ? e.message : String(e)))
+		}
+	})
+
+	function msgText(msg: any): string {
+		if (msg == null || msg.parts == null) return ''
+		let out = ''
+		for (let i = 0; i < msg.parts.length; i++) {
+			const p = msg.parts[i]
+			if (p.type === 'text') out += p.text
+		}
+		return out
+	}
+
+	function lastAssistant(): any {
+		const arr = chat.messages.value
+		for (let i = arr.length - 1; i >= 0; i--) {
+			if (arr[i].role === 'assistant') return arr[i]
+		}
+		return null
+	}
+
+	// 打印 parts 的 type/state，便于看清工具调用部分到底生成成什么
+	function partsDump(msg: any): string {
+		if (msg == null || msg.parts == null) return 'null'
+		const out: string[] = []
+		for (let i = 0; i < msg.parts.length; i++) {
+			const p = msg.parts[i]
+			let s = String(p.type)
+			if (p.state != null) s += '(' + String(p.state) + ')'
+			if (p.toolName != null) s += '<' + String(p.toolName) + '>'
+			if (p.type === 'text') s += '="' + String(p.text).substring(0, 40) + '"'
+			if (p.input != null) s += ' input=' + JSON.stringify(p.input)
+			if (p.output != null) s += ' output=' + JSON.stringify(p.output)
+			out.push(s)
+		}
+		return '[' + out.join(' , ') + ']'
+	}
+
+	function rolesDump(): string {
+		const arr = chat.messages.value
+		const out: string[] = []
+		for (let i = 0; i < arr.length; i++) out.push(arr[i].role)
+		return '(' + arr.length + ')[' + out.join(',') + ']'
+	}
+
+	// 先等状态离开 ready，再等终态，避免 sendMessage 尚未进入 submitted 就误判
+	async function waitTerminal(timeoutMs: number) {
+		const t0 = Date.now()
+		while (Date.now() - t0 < 4000) {
+			if (chat.status.value !== 'ready') break
+			await sleep(30)
+		}
+		while (Date.now() - t0 < timeoutMs) {
+			const st = chat.status.value
+			if (st === 'ready' || st === 'error') return st
+			await sleep(50)
+		}
+		return 'timeout:' + chat.status.value
+	}
+
+	function refreshView() {
+		const lines: string[] = []
+		lines.push('status=' + chat.status.value + '  error=' + (chat.error.value ? (chat.error.value.message ?? 'err') : 'none'))
+		const arr = chat.messages.value
+		for (let i = 0; i < arr.length; i++) {
+			const m = arr[i]
+			const parts = m.parts ?? []
+			let desc = ''
+			for (let j = 0; j < parts.length; j++) {
+				const p = parts[j]
+				if (p.type === 'text') desc += p.text
+				else desc += '[' + p.type + (p.state != null ? ':' + String(p.state) : '') + ']'
+			}
+			lines.push(m.role + ': ' + desc)
+		}
+		view.value = lines
+	}
+
+	onMounted(() => {
+		setInterval(refreshView, 200)
+
+		setTimeout(async () => {
+			log('=== 开始 E2E 场景 ===')
+			log('transport.api = ' + transport.api)
+
+			// 场景 1：文本流式（真流式：多分片、时间跨度 > 500ms）
+			try {
+				const t0 = Date.now()
+				chat.sendMessage({ text: 'hello' })
+				const st = await waitTerminal(20000)
+				const cost = Date.now() - t0
+				const txt = msgText(lastAssistant())
+				const firstChunkGap = transport.firstChunkAt > 0 ? transport.firstChunkAt - transport.startAt : -1
+				check(
+					'1 文本流式',
+					st === 'ready' && txt.indexOf('片段8') >= 0 && transport.chunkCount > 1 && cost > 700,
+					'status=' + st + ' mode=' + transport.lastMode + ' chunks=' + transport.chunkCount + ' 首片延迟=' + firstChunkGap + 'ms 总耗时=' + cost + 'ms text="' + txt + '" parts=' + partsDump(lastAssistant())
+				)
+			} catch (e: any) {
+				check('1 文本流式', false, '异常: ' + (e && e.message ? e.message : String(e)))
+			}
+
+			// 场景 2：工具调用（文本 + tool part 从 input-available 到 output-available）
+			try {
+				chat.sendMessage({ text: 'tool please' })
+				const st = await waitTerminal(20000)
+				await sleep(600)
+				const ai: any = lastAssistant()
+				const parts = ai == null ? [] : (ai.parts ?? [])
+				let toolPart: any = null
+				for (let i = 0; i < parts.length; i++) {
+					const p = parts[i]
+					const isTool = String(p.type).indexOf('tool') >= 0
+					if (isTool) toolPart = p
+				}
+				check(
+					'2 工具调用',
+					st === 'ready' && toolPart != null && toolPart.state === 'output-available',
+					'status=' + st + ' 最后一条 parts=' + partsDump(ai)
+				)
+			} catch (e: any) {
+				check('2 工具调用', false, '异常: ' + (e && e.message ? e.message : String(e)))
+			}
+
+			// 场景 3：regenerate（消息数不变、文本被替换、transport 收到 trigger=regenerate-message）
+			try {
+				const before = chat.messages.value.length
+				const beforeText = msgText(lastAssistant())
+				chat.regenerate()
+				const st = await waitTerminal(20000)
+				await sleep(300)
+				const after = chat.messages.value.length
+				const afterText = msgText(lastAssistant())
+				check(
+					'3 重新生成',
+					st === 'ready' && after === before && transport.lastTrigger === 'regenerate-message' && afterText.indexOf('重生成') >= 0 && afterText !== beforeText,
+					'status=' + st + ' 消息数 ' + before + '->' + after + ' trigger=' + transport.lastTrigger + ' 文本 "' + beforeText + '" -> "' + afterText + '"'
+				)
+			} catch (e: any) {
+				check('3 重新生成', false, '异常: ' + (e && e.message ? e.message : String(e)))
+			}
+
+			// 场景 4：中途 stop（流式过程中打断）
+			try {
+				chat.sendMessage({ text: 'slow please' })
+				await sleep(1200)
+				const midText = msgText(lastAssistant())
+				const midStatus = chat.status.value
+				chat.stop()
+				const st = await waitTerminal(10000)
+				await sleep(300)
+				const finalText = msgText(lastAssistant())
+				check(
+					'4 中途中断',
+					midStatus === 'streaming' && midText.length > 0 && st === 'ready' && finalText === midText,
+					'中断前 status=' + midStatus + ' 已收="' + midText + '" chunks=' + transport.chunkCount + ' 中断后 status=' + st + ' 最终="' + finalText + '"'
+				)
+			} catch (e: any) {
+				check('4 中途中断', false, '异常: ' + (e && e.message ? e.message : String(e)))
+			}
+
+			// 场景 5：HTTP 500 错误进入 error 状态并可读到 error
+			try {
+				chat.sendMessage({ text: 'error please' })
+				const t0 = Date.now()
+				let st = chat.status.value
+				while (Date.now() - t0 < 20000) {
+					st = chat.status.value
+					if (st === 'error') break
+					await sleep(50)
+				}
+				await sleep(200)
+				const errMsg = chat.error.value ? String(chat.error.value.message) : 'none'
+				check('5 错误处理', st === 'error' && errMsg !== 'none', 'status=' + st + ' httpStatus=' + transport.lastStatus + ' error=' + errMsg + ' 耗时=' + (Date.now() - t0) + 'ms')
+			} catch (e: any) {
+				check('5 错误处理', false, '异常: ' + (e && e.message ? e.message : String(e)))
+			}
+
+			// 场景 6：clearError 后继续可用（错误可恢复）
+			try {
+				chat.clearError()
+				const afterClear = chat.error.value == null ? 'none' : 'still'
+				chat.sendMessage({ text: 'hello again' })
+				const st = await waitTerminal(20000)
+				await sleep(200)
+				const txt = msgText(lastAssistant())
+				check('6 错误后恢复', st === 'ready' && afterClear === 'none' && txt.indexOf('片段8') >= 0, 'clearError 后 error=' + afterClear + ' status=' + st + ' text="' + txt + '"')
+			} catch (e: any) {
+				check('6 错误后恢复', false, '异常: ' + (e && e.message ? e.message : String(e)))
+			}
+
+			// 场景 7：多轮上下文（transport 发出的 messages 是否包含全部历史）
+			try {
+				const expected = chat.messages.value.length
+				chat.sendMessage({ text: 'ctx check' })
+				const st = await waitTerminal(20000)
+				await sleep(200)
+				check(
+					'7 上下文携带',
+					st === 'ready' && transport.lastMessagesCount === expected + 1,
+					'本地消息数=' + expected + ' 请求里 messages 条数=' + transport.lastMessagesCount + '（含本次新用户消息，期望 ' + (expected + 1) + '） status=' + st + ' 最终历史=' + rolesDump()
+				)
+			} catch (e: any) {
+				check('7 上下文携带', false, '异常: ' + (e && e.message ? e.message : String(e)))
+			}
+
+			// 场景 8：客户端工具执行闭环（tools + onToolCall + addToolOutput + 自动续发请求）
+			try {
+				chat2.sendMessage({ text: 'clienttool please' })
+				// 等第一段流结束
+				let t0 = Date.now()
+				while (Date.now() - t0 < 20000) {
+					if (chat2.status.value === 'ready' || chat2.status.value === 'error') break
+					await sleep(50)
+				}
+				await sleep(400)
+				// 等自动续发的第二段流结束
+				const reqCount1 = transport2.lastMessagesCount
+				t0 = Date.now()
+				let st2 = chat2.status.value
+				while (Date.now() - t0 < 15000) {
+					st2 = chat2.status.value
+					if (st2 === 'ready' || st2 === 'error') {
+						// 继续观察 1.5s，确认没有第三段请求
+						await sleep(1500)
+						st2 = chat2.status.value
+						break
+					}
+					await sleep(50)
+				}
+				const ai2: any = (() => {
+					const arr = chat2.messages.value
+					for (let i = arr.length - 1; i >= 0; i--) if (arr[i].role === 'assistant') return arr[i]
+					return null
+				})()
+				const parts2 = ai2 == null ? [] : (ai2.parts ?? [])
+				let hasTool = false
+				for (let i = 0; i < parts2.length; i++) if (String(parts2[i].type).indexOf('tool') >= 0) hasTool = true
+				const txt2 = msgText(ai2)
+				check(
+					'8 客户端工具闭环',
+					st2 === 'ready' && hasTool && txt2.indexOf('已收到工具结果') >= 0 && transport2.reqCount === 2,
+					'status=' + st2 + ' 请求次数=' + transport2.reqCount + '（期望 2：首发 + 工具结果续发） 第二次请求 messages=' + reqCount1 + ' 最后一条 parts=' + partsDump(ai2)
+				)
+			} catch (e: any) {
+				check('8 客户端工具闭环', false, '异常: ' + (e && e.message ? e.message : String(e)))
+			}
+
+			// 场景 9：resumeStream（自写 transport 的 reconnectToStream 返回 null，观察其行为）
+			try {
+				let r = 'no-throw'
+				try {
+					const p = chat.resumeStream()
+					await p
+				} catch (e: any) {
+					r = 'throw: ' + (e && e.message ? e.message : String(e))
+				}
+				await sleep(300)
+				log('INFO | 9 resumeStream | 结果=' + r + ' status=' + chat.status.value + ' error=' + (chat.error.value ? String(chat.error.value.message) : 'none'))
+			} catch (e: any) {
+				log('INFO | 9 resumeStream | 外层异常: ' + (e && e.message ? e.message : String(e)))
+			}
+
+			log('=== 结果：PASS=' + pass.value + ' FAIL=' + fail.value + ' ===')
+		}, 600)
+	})
+</script>
+
+<template>
+	<scroll-view style="flex:1;">
+		<view style="flex-direction:column; padding:10px;">
+			<text style="font-size:16px; font-weight:bold; margin-bottom:6px;">自写 ChatTransport E2E（PASS {{ pass }} / FAIL {{ fail }}）</text>
+			<view style="flex-direction:column; background-color:#f2f2f2; padding:6px; margin-bottom:8px;">
+				<view v-for="(line, i) in view" :key="i" style="flex-direction:column;">
+					<text style="font-size:11px;">{{ line }}</text>
+				</view>
+			</view>
+			<view v-for="(item, idx) in logs" :key="idx" style="flex-direction:column; margin-bottom:2px;">
+				<text style="font-size:11px;">{{ item }}</text>
+			</view>
+		</view>
+	</scroll-view>
+</template>
+
+<style>
+</style>

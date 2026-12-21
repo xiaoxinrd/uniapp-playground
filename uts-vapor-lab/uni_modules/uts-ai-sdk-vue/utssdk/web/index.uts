@@ -1,0 +1,154 @@
+/**
+ * web(H5) 平台实现：fetch + ReadableStream 消费 SSE，回调式桥 API。
+ * 本文件仅编译到 web 平台，可安全使用浏览器 API 与宽松断言。
+ */
+import { ChatStreamListener, STREAM_EVENT_PAYLOAD, STREAM_EVENT_DONE, STREAM_EVENT_ERROR, StartChatStream, StopChatStream } from '../interface.uts'
+import { SseLineParser } from '../core/stream-parser.uts'
+import { ERR_HTTP_STATUS, ERR_NETWORK } from '../unierror.uts'
+
+/** JSON 字符串转义（事件对象构造用，行为跨目标一致） */
+function jsonEscape(s: string): string {
+    let out = ''
+    for (let i = 0; i < s.length; i++) {
+        const c = s.charAt(i)
+        if (c == '"') {
+            out = out + '\\"'
+        } else if (c == '\\') {
+            out = out + '\\\\'
+        } else if (c == '\n') {
+            out = out + '\\n'
+        } else if (c == '\r') {
+            out = out + '\\r'
+        } else if (c == '\t') {
+            out = out + '\\t'
+        } else {
+            out = out + c
+        }
+    }
+    return out
+}
+
+function payloadEvent(payload: string): UTSJSONObject {
+    const ev = JSON.parseObject('{"type":"' + STREAM_EVENT_PAYLOAD + '","payload":"' + jsonEscape(payload) + '"}')
+    if (ev != null) {
+        return ev
+    }
+    return JSON.parseObject('{"type":"payload","payload":""}') as UTSJSONObject
+}
+
+function doneEvent(): UTSJSONObject {
+    return JSON.parseObject('{"type":"' + STREAM_EVENT_DONE + '"}') as UTSJSONObject
+}
+
+function errorEvent(code: number, message: string): UTSJSONObject {
+    const ev = JSON.parseObject('{"type":"' + STREAM_EVENT_ERROR + '","code":' + code.toString() + ',"message":"' + jsonEscape(message) + '"}')
+    if (ev != null) {
+        return ev
+    }
+    return JSON.parseObject('{"type":"error","code":0,"message":"unknown"}') as UTSJSONObject
+}
+
+class WebStreamEntry {
+    controller: AbortController
+    parser: SseLineParser = new SseLineParser()
+    stopped: boolean = false
+
+    constructor(controller: AbortController) {
+        this.controller = controller
+    }
+}
+
+let streamSeq: number = 0
+const entries: any = {}
+
+async function runStream(id: string, entry: WebStreamEntry, api: string, extraHeaders: UTSJSONObject | null, body: string, listener: ChatStreamListener): Promise<void> {
+    try {
+        const ctrl = entry.controller
+        const headers: any = {
+            'Content-Type': 'application/json',
+            'Accept': 'text/event-stream'
+        }
+        if (extraHeaders != null) {
+            extraHeaders.toMap().forEach((v: any | null, k: string) => {
+                headers[k] = v == null ? '' : v.toString()
+            })
+        }
+        const resp = await fetch(api, {
+            method: 'POST',
+            headers: headers,
+            body: body,
+            signal: ctrl.signal
+        } as any)
+        if (!resp.ok) {
+            listener(errorEvent(ERR_HTTP_STATUS, 'HTTP 状态码异常：' + resp.status.toString()))
+            return
+        }
+        const stream = resp.body
+        if (stream == null) {
+            listener(errorEvent(ERR_HTTP_STATUS, '响应缺少内容流'))
+            return
+        }
+        const reader = stream.getReader()
+        const decoder = new TextDecoder('utf-8')
+        while (true) {
+            const chunk = await reader.read()
+            if (chunk.done) {
+                break
+            }
+            const value = chunk.value
+            if (value == null) {
+                break
+            }
+            const payloads = entry.parser.feed(decoder.decode(value))
+            for (let i = 0; i < payloads.length; i++) {
+                listener(payloadEvent(payloads[i]))
+            }
+        }
+        const rest = entry.parser.flush()
+        for (let i = 0; i < rest.length; i++) {
+            listener(payloadEvent(rest[i]))
+        }
+        listener(doneEvent())
+    } catch (e) {
+        if (entry.stopped) {
+            listener(doneEvent())
+        } else {
+            const message = e instanceof Error ? e.message : '' + e
+            listener(errorEvent(ERR_NETWORK, '网络请求失败：' + message))
+        }
+    }
+}
+
+export const startChatStream: StartChatStream = function (options: UTSJSONObject, listener: ChatStreamListener): string {
+    streamSeq++
+    const id = 'web-' + streamSeq.toString()
+    const api = options.getString('api')
+    if (api == null) {
+        listener(errorEvent(ERR_NETWORK, 'options.api 缺失'))
+        return id
+    }
+    const ctrl = new AbortController()
+    const entry = new WebStreamEntry(ctrl)
+    entries[id] = entry
+    const body = options.getString('body')
+    if (body == null) {
+        listener(errorEvent(ERR_NETWORK, 'options.body 缺失'))
+        return id
+    }
+    const extraHeaders = options.getJSON('headers')
+    doRun(id, entry, api, extraHeaders, body, listener)
+    return id
+}
+
+function doRun(id: string, entry: WebStreamEntry, api: string, extraHeaders: UTSJSONObject | null, body: string, listener: ChatStreamListener): void {
+    runStream(id, entry, api, extraHeaders, body, listener)
+}
+
+export const stopChatStream: StopChatStream = function (streamId: string): void {
+    const entry = entries[streamId] as WebStreamEntry | null
+    if (entry != null) {
+        entry.stopped = true
+        entry.controller.abort()
+        delete entries[streamId]
+    }
+}

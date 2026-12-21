@@ -1,0 +1,58 @@
+<script setup lang="ts">
+	import { ref } from 'vue'
+
+	const lines = ref<string[]>([])
+	const finished = ref(false)
+
+	function add(s: string) {
+		lines.value.push(s)
+		console.log('[PROBE] ' + s)
+	}
+
+	onMounted(() => {
+		add('=== vapor page mounted ===')
+		add('typeof fetch = ' + (typeof fetch))
+		add('typeof Request = ' + (typeof Request))
+		add('typeof Response = ' + (typeof Response))
+		add('typeof Headers = ' + (typeof Headers))
+		add('typeof ReadableStream = ' + (typeof ReadableStream))
+		add('typeof TransformStream = ' + (typeof TransformStream))
+		add('typeof TextEncoder = ' + (typeof TextEncoder))
+		add('typeof TextDecoder = ' + (typeof TextDecoder))
+		add('typeof AbortController = ' + (typeof AbortController))
+		add('typeof AbortSignal = ' + (typeof AbortSignal))
+		add('typeof structuredClone = ' + (typeof structuredClone))
+		add('typeof EventSource = ' + (typeof EventSource))
+		add('typeof XMLHttpRequest = ' + (typeof XMLHttpRequest))
+		add('typeof WebSocket = ' + (typeof WebSocket))
+		add('typeof URL = ' + (typeof URL))
+		add('typeof Blob = ' + (typeof Blob))
+		add('typeof FormData = ' + (typeof FormData))
+		add('typeof crypto = ' + (typeof crypto))
+		add('typeof queueMicrotask = ' + (typeof queueMicrotask))
+		add('typeof window = ' + (typeof window))
+		add('typeof document = ' + (typeof document))
+		add('typeof navigator = ' + (typeof navigator))
+		add('typeof process = ' + (typeof process))
+		add('typeof require = ' + (typeof require))
+		add('typeof globalThis = ' + (typeof globalThis))
+		add('typeof uni = ' + (typeof uni))
+		add('typeof eval = ' + (typeof eval))
+		finished.value = true
+	})
+</script>
+
+<template>
+	<scroll-view style="flex:1;">
+		<view style="flex-direction:column; padding:12px;">
+			<text style="font-size:18px; font-weight:bold; margin-bottom:8px;">uni-app x 蒸汽模式 - JS 运行环境探针</text>
+			<text style="font-size:13px; color:#888888; margin-bottom:8px;">status: {{ finished ? 'done' : 'running' }}</text>
+			<view v-for="(item, idx) in lines" :key="idx" style="flex-direction:column; margin-bottom:2px;">
+				<text style="font-size:12px;">{{ item }}</text>
+			</view>
+		</view>
+	</scroll-view>
+</template>
+
+<style>
+</style>

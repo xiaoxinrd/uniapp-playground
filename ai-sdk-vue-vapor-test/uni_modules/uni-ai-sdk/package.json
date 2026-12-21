@@ -1,0 +1,102 @@
+{
+	"id": "uni-ai-sdk",
+	"displayName": "uni-ai-sdk（@ai-sdk/vue 的 uni-app 适配层）",
+	"version": "1.0.0",
+	"description": "在 uni-app（H5 / app-android）里以与 @ai-sdk/vue 相同的方式使用 useChat：自动垫 stream 垫片，并用 uts 插件（uni.request 分片）或浏览器 fetch 拿流式响应。一个插件同时适配两端。",
+	"keywords": [
+		"uts",
+		"ai-sdk",
+		"useChat",
+		"stream",
+		"sse"
+	],
+	"repository": "",
+	"engines": {
+		"HBuilderX": "^5.0.0",
+		"uni-app-x": "^4.0.0"
+	},
+	"dependencies": {
+		"@ai-sdk/vue": "^4.0.0",
+		"ai": "^7.0.0",
+		"web-streams-polyfill": "^4.0.0"
+	},
+	"dcloudext": {
+		"type": "uts",
+		"sale": {
+			"regular": {
+				"price": "0.00"
+			},
+			"sourcecode": {
+				"price": "0.00"
+			}
+		},
+		"contact": {
+			"qq": ""
+		},
+		"declaration": {
+			"ads": "",
+			"data": "",
+			"permissions": ""
+		},
+		"npmurl": "",
+		"vapor": "√",
+		"darkmode": "-",
+		"i18n": "-",
+		"widescreen": "-"
+	},
+	"uni_modules": {
+		"dependencies": [],
+		"encrypt": [],
+		"platforms": {
+			"cloud": {
+				"tcb": "-",
+				"aliyun": "-",
+				"alipay": "-"
+			},
+			"client": {
+				"uni-app": {
+					"vue": {
+						"vue2": "x",
+						"vue3": "x"
+					},
+					"web": {
+						"safari": "x",
+						"chrome": "x"
+					},
+					"app": {
+						"vue": "x",
+						"nvue": "x",
+						"android": "x",
+						"ios": "x",
+						"harmony": "x"
+					},
+					"mp": {
+						"weixin": "x",
+						"alipay": "x",
+						"toutiao": "x",
+						"baidu": "x",
+						"kuaishou": "x",
+						"jd": "x",
+						"harmony": "x",
+						"qq": "x",
+						"lark": "x"
+					}
+				},
+				"uni-app-x": {
+					"web": {
+						"safari": "-",
+						"chrome": "√"
+					},
+					"app": {
+						"android": "√",
+						"ios": "x",
+						"harmony": "x"
+					},
+					"mp": {
+						"weixin": "x"
+					}
+				}
+			}
+		}
+	}
+}

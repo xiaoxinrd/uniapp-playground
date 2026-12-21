@@ -1,0 +1,41 @@
+/**
+ * uts-ai-sdk-vue 原生传输桥契约
+ *
+ * 本包是「@ai-sdk/vue 原包 + 自定义 ChatTransport」路线的原生传输层：
+ * 只负责 网络请求 + SSE 分帧 + 中断，不做任何消息状态机
+ * （UIMessage 组装、status 流转全部由 @ai-sdk 的 Chat 类在 js 层完成）。
+ *
+ * 上层（composables/uni-chat-transport.ts）通过自定义 ChatTransport 调用本桥，
+ * 并把本桥的事件装配成 ReadableStream<UIMessageChunk> 交给 Chat 消费。
+ *
+ * 页面引入方式（只能引入到插件根目录）：
+ *   import { startChatStream, stopChatStream } from '@/uni_modules/uts-ai-sdk-vue'
+ */
+
+/** 流事件：js 侧监听器收到的回调参数 */
+/**
+ * 流事件监听器（单函数回调，跨语言最稳形态）
+ * event 字段：
+ * - type: 'payload' 时 payload 为一条 SSE data 负载（JSON 字符串，含 UI Message Stream 协议事件）
+ * - type: 'done'    时表示流正常结束（服务端关闭或连接 EOF）
+ * - type: 'error'   时 code 为错误码、message 为错误描述
+ */
+export type ChatStreamListener = (event: UTSJSONObject) => void
+
+/** 流事件类型字段约定 */
+export const STREAM_EVENT_PAYLOAD: string = 'payload'
+export const STREAM_EVENT_DONE: string = 'done'
+export const STREAM_EVENT_ERROR: string = 'error'
+
+/**
+ * 启动一条流式请求。
+ * options 字段：
+ * - api: string                     服务端端点（返回 AI SDK v5 UI Message Stream）
+ * - headers: UTSJSONObject | null   额外请求头
+ * - body: string                    完整请求体 JSON 字符串（由 js 层组装，含 id/trigger/messages）
+ * 返回 streamId，用于 stopChatStream。
+ */
+export type StartChatStream = (options: UTSJSONObject, listener: ChatStreamListener) => string
+
+/** 中断一条流（已结束/不存在的 id 静默忽略） */
+export type StopChatStream = (streamId: string) => void

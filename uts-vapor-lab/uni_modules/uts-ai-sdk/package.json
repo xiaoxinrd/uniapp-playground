@@ -1,0 +1,43 @@
+{
+  "id": "uts-ai-sdk",
+  "displayName": "uts-ai-sdk",
+  "version": "0.1.0",
+  "description": "@ai-sdk/vue v5 的 uni-app x 蒸汽模式 UTS 插件等价实现：流式对话 useChat，兼容 H5 与 Android",
+  "keywords": [
+    "uts",
+    "ai-sdk",
+    "useChat",
+    "sse",
+    "stream",
+    "chat"
+  ],
+  "repository": "",
+  "engines": {
+    "HBuilderX": "^5.21.0"
+  },
+  "dcloudext": {
+    "type": "uts",
+    "sale": {
+      "regular": { "price": "0.00" },
+      "sourcecode": { "price": "0.00" }
+    },
+    "contact": { "qq": "" },
+    "declaration": {
+      "ads": "无",
+      "data": "插件不采集任何数据",
+      "permissions": "无（Android 端联网依赖应用自身的 INTERNET 权限）"
+    },
+    "npmurl": ""
+  },
+  "uni_modules": {
+    "dependencies": [],
+    "encrypt": [],
+    "compatibility": {
+      "uni-app-x": {
+        "web": "y",
+        "app-android": "y"
+      }
+    },
+    "uni-ext-api": {}
+  }
+}

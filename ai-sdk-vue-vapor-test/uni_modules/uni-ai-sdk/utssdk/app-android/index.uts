@@ -1,0 +1,231 @@
+/**
+ * uni-ai-sdk-native（app-android 实现）
+ *
+ * 职责：用一个 uni.request(enableChunked) 拿 SSE 分片字节，在 UTS 侧做 UTF-8 增量解码，
+ * 累积成字符串，等 JS 侧来 drain。
+ *
+ * 为什么是「JS 轮询拉」而不是「UTS 主动回调」：
+ * 实测 UTS 把分片 ArrayBuffer 通过回调传给 JS 时，只有第一次能真正进到 JS 函数体，
+ * 后续 11 次 UTS 侧已触发但 JS 侧无任何日志、也无异常（回调被静默吞掉）。
+ * 字符串 + JS→UTS 调用方向是稳定的，所以改为拉取模型。
+ */
+
+import {
+  OpenStreamOptions,
+  OpenStream,
+  DrainStream,
+  StreamStatusCode,
+  StreamHttpStatus,
+  StreamErrorText,
+  CloseStream
+} from '../interface.uts'
+
+/** 手写 UTF-8 增量解码：UTS 环境没有 TextDecoder，只能自己按字节解 */
+class Utf8Decoder {
+  /** 上一片里没凑够的多字节序列（1~3 个字节） */
+  pending : Array<number> = []
+
+  decode(bytes : Uint8Array) : string {
+    const data = this.pending
+    let i = 0
+    while (i < bytes.length) {
+      data.push(bytes[i])
+      i = i + 1
+    }
+
+    let out : string = ''
+    let p = 0
+    while (p < data.length) {
+      const b0 = data[p]
+      if (b0 < 0x80) {
+        out = out + String.fromCharCode(b0)
+        p = p + 1
+        continue
+      }
+      let need = 0
+      let cp = 0
+      if ((b0 & 0xE0) == 0xC0) {
+        need = 1
+        cp = b0 & 0x1F
+      } else if ((b0 & 0xF0) == 0xE0) {
+        need = 2
+        cp = b0 & 0x0F
+      } else if ((b0 & 0xF8) == 0xF0) {
+        need = 3
+        cp = b0 & 0x07
+      } else {
+        // 非法起始字节，替换成 U+FFFD
+        out = out + String.fromCharCode(0xFFFD)
+        p = p + 1
+        continue
+      }
+      if (p + need >= data.length) {
+        // 半截字符，留到下一片
+        break
+      }
+      let ok = true
+      let k = 1
+      while (k <= need) {
+        const bk = data[p + k]
+        if ((bk & 0xC0) != 0x80) {
+          ok = false
+          break
+        }
+        cp = (cp << 6) | (bk & 0x3F)
+        k = k + 1
+      }
+      if (!ok) {
+        out = out + String.fromCharCode(0xFFFD)
+        p = p + 1
+        continue
+      }
+      if (cp <= 0xFFFF) {
+        out = out + String.fromCharCode(cp)
+      } else {
+        const v = cp - 0x10000
+        out = out + String.fromCharCode(0xD800 + (v >> 10))
+        out = out + String.fromCharCode(0xDC00 + (v & 0x3FF))
+      }
+      p = p + need + 1
+    }
+
+    // 未消费的尾部留到下次
+    const rest : Array<number> = []
+    while (p < data.length) {
+      rest.push(data[p])
+      p = p + 1
+    }
+    this.pending = rest
+
+    return out
+  }
+}
+
+class StreamState {
+  key : number
+  /** 0 进行中 1 结束 2 出错 */
+  status : number = 0
+  httpStatus : number = 0
+  errorText : string = ''
+  /** 尚未被 JS 取走的文本 */
+  text : string = ''
+  chunkSeq : number = 0
+  decoder : Utf8Decoder = new Utf8Decoder()
+
+  constructor(key : number) {
+    this.key = key
+  }
+}
+
+let seq : number = 0
+// 注意：不能用 Map<number, ...> 存句柄。
+// JS 传进来的整数会被转成 Kotlin Int，而 UTS 内部 seq 是 Double，
+// HashMap 的 key 类型不一致 → get 永远 null（实测 drain found=false）。
+// 改成数组，按 id-1 下标取，走的是数字下标转换，不受装箱类型影响。
+const states : Array<StreamState> = []
+const tasks : Array<RequestTask> = []
+
+/** 排查问题时改成 true，会在 logcat 打出每条流的响应头/分片/取走情况 */
+const DEBUG : boolean = false
+const MAX_LOG : number = 6
+
+const getState = (id : number) : StreamState | null => {
+  const idx = id - 1
+  if (idx < 0 || idx >= states.length) return null
+  return states[idx]
+}
+
+export const openStream : OpenStream = (options : OpenStreamOptions) : number => {
+  seq = seq + 1
+  const id = seq
+  const state = new StreamState(id)
+  states.push(state)
+  if (DEBUG) {
+    console.log('[NATIVE] openStream id=' + id + ' url=' + options.url)
+  }
+
+  const header = options.header ?? {}
+  const payload = options.data ?? ''
+
+  const task = uni.request({
+    url: options.url,
+    method: 'POST',
+    header: header,
+    data: payload,
+    timeout: options.timeout ?? 60000,
+    enableChunked: true,
+    responseType: 'text',
+    success: (_) => {
+      if (state.status == 0) {
+        state.status = 1
+      }
+    },
+    fail: (err) => {
+      if (state.status == 0) {
+        state.status = 2
+        state.errorText = err.errMsg ?? 'request failed'
+      }
+    }
+  })
+
+  task.onHeadersReceived((res) => {
+    state.httpStatus = res.statusCode
+    if (state.httpStatus >= 400 && state.status == 0) {
+      state.status = 2
+      state.errorText = 'HTTP ' + state.httpStatus.toString()
+    }
+  })
+
+  task.onChunkReceived((res) => {
+    if (state.status != 0) return
+    state.chunkSeq = state.chunkSeq + 1
+    const piece = state.decoder.decode(new Uint8Array(res.data))
+    state.text = state.text + piece
+    if (DEBUG && state.chunkSeq <= MAX_LOG) {
+      console.log('[NATIVE] id=' + id + ' chunk#' + state.chunkSeq.toString() + ' decoded=' + piece.length.toString() + ' total=' + state.text.length.toString())
+    }
+    if (state.httpStatus == 0) {
+      state.httpStatus = 200
+    }
+  })
+
+  tasks.push(task)
+  return id
+}
+
+export const drainStream : DrainStream = (id : number) : string => {
+  const state = getState(id)
+  if (state == null) return ''
+  const text = state.text
+  state.text = ''
+  return text
+}
+
+export const streamStatusCode : StreamStatusCode = (id : number) : number => {
+  const state = getState(id)
+  if (state == null) return -1
+  return state.status
+}
+
+export const streamHttpStatus : StreamHttpStatus = (id : number) : number => {
+  const state = getState(id)
+  if (state == null) return 0
+  return state.httpStatus
+}
+
+export const streamErrorText : StreamErrorText = (id : number) : string => {
+  const state = getState(id)
+  if (state == null) return ''
+  return state.errorText
+}
+
+export const closeStream : CloseStream = (id : number) : void => {
+  const idx = id - 1
+  const state = getState(id)
+  if (state != null && state.status == 0) {
+    state.status = 1
+  }
+  if (idx >= 0 && idx < tasks.length) {
+    tasks[idx].abort()
+  }
+}

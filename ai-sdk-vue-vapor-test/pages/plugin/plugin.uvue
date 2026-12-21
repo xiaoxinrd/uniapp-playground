@@ -1,0 +1,283 @@
+<script setup lang="ts">
+	import { ref } from 'vue'
+	// 唯一需要改的地方：从插件入口引入，其余写法与 @ai-sdk/vue 完全一致
+	import { useChat, tool, jsonSchema, lastAssistantMessageIsCompleteWithToolCalls } from '@/uni_modules/uni-ai-sdk/index'
+
+	const logs = ref<string[]>([])
+	const view = ref<string[]>([])
+	const pass = ref(0)
+	const fail = ref(0)
+
+	function log(s: string) {
+		logs.value.push(s)
+		console.log('[PLUGIN] ' + s)
+	}
+
+	function check(name: string, ok: boolean, extra: string) {
+		if (ok) {
+			pass.value++
+			log('PASS | ' + name + ' | ' + extra)
+		} else {
+			fail.value++
+			log('FAIL | ' + name + ' | ' + extra)
+		}
+	}
+
+	function sleep(ms: number) {
+		return new Promise((resolve) => setTimeout(resolve, ms))
+	}
+
+	const API = 'http://127.0.0.1:8799/api/chat'
+
+	// 用法 1：只给 api（和 @ai-sdk/vue 的 chat 用法一致）
+	const chat: any = useChat({
+		api: API,
+		debug: true,
+		onError: (e: any) => {
+			log('onError: ' + (e && e.message ? e.message : String(e)))
+		}
+	})
+
+	// 用法 2：带工具定义 + 客户端工具执行闭环
+	const chat2: any = useChat({
+		api: API,
+		tools: {
+			getWeather: tool({
+				description: '查询城市天气',
+				inputSchema: jsonSchema({
+					type: 'object',
+					properties: { city: { type: 'string' } },
+					required: ['city']
+				} as any)
+			} as any)
+		} as any,
+		onToolCall: (arg: any) => {
+			const tc = arg.toolCall
+			log('onToolCall 触发: ' + tc.toolName + ' input=' + JSON.stringify(tc.input))
+			chat2.addToolOutput({
+				tool: 'getWeather',
+				toolCallId: tc.toolCallId,
+				output: { city: '成都', temp: 30 }
+			} as any)
+		},
+		sendAutomaticallyWhen: lastAssistantMessageIsCompleteWithToolCalls,
+		onError: (e: any) => {
+			log('chat2 onError: ' + (e && e.message ? e.message : String(e)))
+		}
+	})
+
+	function msgText(msg: any): string {
+		if (msg == null || msg.parts == null) return ''
+		let out = ''
+		for (let i = 0; i < msg.parts.length; i++) {
+			const p = msg.parts[i]
+			if (p.type === 'text') out += p.text
+		}
+		return out
+	}
+
+	function lastAssistant(chatRef: any): any {
+		const arr = chatRef.messages.value
+		for (let i = arr.length - 1; i >= 0; i--) {
+			if (arr[i].role === 'assistant') return arr[i]
+		}
+		return null
+	}
+
+	function partsDump(msg: any): string {
+		if (msg == null || msg.parts == null) return 'null'
+		const out: string[] = []
+		for (let i = 0; i < msg.parts.length; i++) {
+			const p = msg.parts[i]
+			let s = String(p.type)
+			if (p.state != null) s += '(' + String(p.state) + ')'
+			if (p.type === 'text') s += '="' + String(p.text).substring(0, 30) + '"'
+			if (p.input != null) s += ' in=' + JSON.stringify(p.input)
+			if (p.output != null) s += ' out=' + JSON.stringify(p.output)
+			out.push(s)
+		}
+		return '[' + out.join(' , ') + ']'
+	}
+
+	async function waitTerminal(chatRef: any, timeoutMs: number) {
+		const t0 = Date.now()
+		while (Date.now() - t0 < 4000) {
+			if (chatRef.status.value !== 'ready') break
+			await sleep(30)
+		}
+		while (Date.now() - t0 < timeoutMs) {
+			const st = chatRef.status.value
+			if (st === 'ready' || st === 'error') return st
+			await sleep(50)
+		}
+		return 'timeout:' + chatRef.status.value
+	}
+
+	function refreshView() {
+		const lines: string[] = []
+		lines.push('chat: status=' + chat.status.value + '  条数=' + chat.messages.value.length)
+		lines.push('chat2: status=' + chat2.status.value + '  条数=' + chat2.messages.value.length)
+		const arr = chat.messages.value
+		const tail = arr.length > 4 ? arr.length - 4 : 0
+		for (let i = tail; i < arr.length; i++) {
+			lines.push(arr[i].role + ': ' + msgText(arr[i]).substring(0, 60))
+		}
+		view.value = lines
+	}
+
+	onMounted(() => {
+		setInterval(refreshView, 200)
+
+		setTimeout(async () => {
+			log('=== 插件版 E2E 开始 ===')
+
+			// 1 文本流式
+			try {
+				const t0 = Date.now()
+				chat.sendMessage({ text: 'hello' })
+				const st = await waitTerminal(chat, 20000)
+				const cost = Date.now() - t0
+				const txt = msgText(lastAssistant(chat))
+				check('1 文本流式', st === 'ready' && txt.indexOf('片段8') >= 0 && cost > 700, 'status=' + st + ' 耗时=' + cost + 'ms text="' + txt + '" parts=' + partsDump(lastAssistant(chat)))
+			} catch (e: any) {
+				check('1 文本流式', false, '异常: ' + (e && e.message ? e.message : String(e)))
+			}
+
+			// 2 工具调用（服务端执行）
+			try {
+				chat.sendMessage({ text: 'tool please' })
+				const st = await waitTerminal(chat, 20000)
+				await sleep(600)
+				const ai: any = lastAssistant(chat)
+				const parts = ai == null ? [] : (ai.parts ?? [])
+				let toolPart: any = null
+				for (let i = 0; i < parts.length; i++) {
+					if (String(parts[i].type).indexOf('tool') >= 0) toolPart = parts[i]
+				}
+				check('2 工具调用', st === 'ready' && toolPart != null && toolPart.state === 'output-available', 'status=' + st + ' parts=' + partsDump(ai))
+			} catch (e: any) {
+				check('2 工具调用', false, '异常: ' + (e && e.message ? e.message : String(e)))
+			}
+
+			// 3 regenerate
+			try {
+				const before = chat.messages.value.length
+				const beforeText = msgText(lastAssistant(chat))
+				chat.regenerate()
+				const st = await waitTerminal(chat, 20000)
+				await sleep(300)
+				const after = chat.messages.value.length
+				const afterText = msgText(lastAssistant(chat))
+				check('3 重新生成', st === 'ready' && after === before && afterText.indexOf('重生成') >= 0 && afterText !== beforeText, 'status=' + st + ' 消息数 ' + before + '->' + after + ' 文本 "' + beforeText + '" -> "' + afterText + '"')
+			} catch (e: any) {
+				check('3 重新生成', false, '异常: ' + (e && e.message ? e.message : String(e)))
+			}
+
+			// 4 中途 stop
+			try {
+				chat.sendMessage({ text: 'slow please' })
+				await sleep(1200)
+				const midText = msgText(lastAssistant(chat))
+				const midStatus = chat.status.value
+				chat.stop()
+				const st = await waitTerminal(chat, 10000)
+				await sleep(300)
+				const finalText = msgText(lastAssistant(chat))
+				check('4 中途中断', midStatus === 'streaming' && midText.length > 0 && st === 'ready' && finalText === midText, '中断前=' + midStatus + ' 已收="' + midText + '" 中断后=' + st)
+			} catch (e: any) {
+				check('4 中途中断', false, '异常: ' + (e && e.message ? e.message : String(e)))
+			}
+
+			// 5 HTTP 500
+			try {
+				chat.sendMessage({ text: 'error please' })
+				const t0 = Date.now()
+				let st = chat.status.value
+				while (Date.now() - t0 < 20000) {
+					st = chat.status.value
+					if (st === 'error') break
+					await sleep(50)
+				}
+				await sleep(200)
+				const errMsg = chat.error.value ? String(chat.error.value.message) : 'none'
+				check('5 错误处理', st === 'error' && errMsg !== 'none', 'status=' + st + ' error=' + errMsg)
+			} catch (e: any) {
+				check('5 错误处理', false, '异常: ' + (e && e.message ? e.message : String(e)))
+			}
+
+			// 6 clearError 后恢复
+			try {
+				chat.clearError()
+				chat.sendMessage({ text: 'hello again' })
+				const st = await waitTerminal(chat, 20000)
+				await sleep(200)
+				const txt = msgText(lastAssistant(chat))
+				check('6 错误后恢复', st === 'ready' && txt.indexOf('片段8') >= 0, 'status=' + st + ' text="' + txt + '"')
+			} catch (e: any) {
+				check('6 错误后恢复', false, '异常: ' + (e && e.message ? e.message : String(e)))
+			}
+
+			// 7 客户端工具闭环
+			try {
+				chat2.sendMessage({ text: 'clienttool please' })
+				let t0 = Date.now()
+				while (Date.now() - t0 < 20000) {
+					if (chat2.status.value === 'ready' || chat2.status.value === 'error') break
+					await sleep(50)
+				}
+				await sleep(400)
+				t0 = Date.now()
+				let st2 = chat2.status.value
+				while (Date.now() - t0 < 15000) {
+					st2 = chat2.status.value
+					if (st2 === 'ready' || st2 === 'error') {
+						await sleep(1500)
+						st2 = chat2.status.value
+						break
+					}
+					await sleep(50)
+				}
+				const ai2: any = lastAssistant(chat2)
+				const txt2 = msgText(ai2)
+				check('7 客户端工具闭环', st2 === 'ready' && txt2.indexOf('已收到工具结果') >= 0, 'status=' + st2 + ' parts=' + partsDump(ai2))
+			} catch (e: any) {
+				check('7 客户端工具闭环', false, '异常: ' + (e && e.message ? e.message : String(e)))
+			}
+
+			// 8 resumeStream 行为
+			try {
+				let r = 'no-throw'
+				try {
+					await chat.resumeStream()
+				} catch (e: any) {
+					r = 'throw: ' + (e && e.message ? e.message : String(e))
+				}
+				await sleep(200)
+				log('INFO | 8 resumeStream | ' + r + ' status=' + chat.status.value)
+			} catch (e: any) {
+				log('INFO | 8 resumeStream | 外层异常: ' + (e && e.message ? e.message : String(e)))
+			}
+
+			log('=== 结果：PASS=' + pass.value + ' FAIL=' + fail.value + ' ===')
+		}, 800)
+	})
+</script>
+
+<template>
+	<scroll-view style="flex:1;">
+		<view style="flex-direction:column; padding:10px;">
+			<text style="font-size:16px; font-weight:bold; margin-bottom:6px;">uni-ai-sdk 插件版（PASS {{ pass }} / FAIL {{ fail }}）</text>
+			<view style="flex-direction:column; background-color:#f2f2f2; padding:6px; margin-bottom:8px;">
+				<view v-for="(line, i) in view" :key="i" style="flex-direction:column;">
+					<text style="font-size:11px;">{{ line }}</text>
+				</view>
+			</view>
+			<view v-for="(item, idx) in logs" :key="idx" style="flex-direction:column; margin-bottom:2px;">
+				<text style="font-size:11px;">{{ item }}</text>
+			</view>
+		</view>
+	</scroll-view>
+</template>
+
+<style>
+</style>

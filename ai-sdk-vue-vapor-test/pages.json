@@ -1,0 +1,27 @@
+{
+	"pages": [
+		{
+			"path": "pages/plugin/plugin",
+			"style": {
+				"navigationBarTitleText": "uni-ai-sdk 插件版 useChat"
+			}
+		},
+		{
+			"path": "pages/chat/chat",
+			"style": {
+				"navigationBarTitleText": "@ai-sdk/vue useChat（裸装版）"
+			}
+		},
+		{
+			"path": "pages/index/index",
+			"style": {
+				"navigationBarTitleText": "Vapor 环境探针"
+			}
+		}
+	],
+	"globalStyle": {
+		"navigationBarTextStyle": "black",
+		"navigationBarBackgroundColor": "#F8F8F8",
+		"backgroundColor": "#F8F8F8"
+	}
+}

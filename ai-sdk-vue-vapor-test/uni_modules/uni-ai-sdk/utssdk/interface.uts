@@ -1,0 +1,44 @@
+/**
+ * uni-ai-sdk-native 对外类型声明
+ *
+ * 设计取舍：**不用「每个分片回调一次 JS 函数」的方式**。
+ * 实测在 uni-app x 蒸汽模式 app-android 上，UTS → JS 的回调只有第一次能真正执行
+ * （UTS 侧 onChunkReceived 已触发 12 次，JS 侧只收到 1 次；且无异常抛到 JS）。
+ * 因此改成「UTS 侧累积 + JS 侧轮询拉取」：字符串跨桥最稳，且拉取方向是 JS → UTS（可靠方向）。
+ *
+ * 分工：
+ *  - UTS：拿 uni.request 的分片字节、做 UTF-8 增量解码、累积文本、维护状态
+ *  - JS ：轮询 drainStream 取文本，拼 SSE 帧、产出 UIMessageChunk
+ */
+
+/** 一个流式请求的开启参数 */
+export type OpenStreamOptions = {
+  /** 请求地址 */
+  url: string
+  /** 请求方法，默认 POST */
+  method?: string | null
+  /** 请求头 */
+  header?: UTSJSONObject | null
+  /** 请求体（已序列化好的字符串） */
+  data?: string | null
+  /** 超时时间（毫秒），默认 60s */
+  timeout?: number | null
+}
+
+/** 打开一个流式请求，返回句柄 id */
+export type OpenStream = (options : OpenStreamOptions) => number
+
+/** 取出并清空到目前为止累积的文本（UTF-8 已解码） */
+export type DrainStream = (id : number) => string
+
+/** 流状态：0 进行中、1 正常结束、2 出错、-1 句柄不存在 */
+export type StreamStatusCode = (id : number) => number
+
+/** 流的 HTTP 状态码（收到响应头后才有值，未收到为 0） */
+export type StreamHttpStatus = (id : number) => number
+
+/** 错误信息（statusCode 为 2 时有效） */
+export type StreamErrorText = (id : number) => string
+
+/** 关闭（中断）一个流式请求 */
+export type CloseStream = (id : number) => void

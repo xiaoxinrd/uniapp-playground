@@ -1,0 +1,8 @@
+<script setup lang="ts">
+	onLaunch(() => {
+		console.log('[PROBE] App onLaunch')
+	})
+</script>
+
+<style>
+</style>

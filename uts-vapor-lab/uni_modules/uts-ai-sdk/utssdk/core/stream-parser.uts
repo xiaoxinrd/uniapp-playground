@@ -1,0 +1,57 @@
+/**
+ * SSE 流解析器（平台无关纯逻辑）
+ *
+ * 按行缓冲网络分片，抽取每个 SSE data 字段的负载；
+ * event: / id: / retry: 及注释行 v0.1 忽略。
+ */
+export class SseLineParser {
+    private buffer: string = ''
+
+    /** 输入一个网络分片，返回其中解析出的完整 data 负载列表 */
+    feed(chunk: string): Array<string> {
+        const out: Array<string> = new Array<string>()
+        this.buffer = this.buffer + chunk
+        let rest: string = this.buffer
+        while (true) {
+            const idx = rest.indexOf('\n')
+            if (idx < 0) {
+                break
+            }
+            const line = this.stripCr(rest.substring(0, idx))
+            rest = rest.substring(idx + 1)
+            this.handleLine(line, out)
+        }
+        this.buffer = rest
+        return out
+    }
+
+    /** 流结束时调用：处理缓冲区中的残留行 */
+    flush(): Array<string> {
+        const out: Array<string> = new Array<string>()
+        if (this.buffer.length > 0) {
+            this.handleLine(this.stripCr(this.buffer), out)
+            this.buffer = ''
+        }
+        return out
+    }
+
+    private stripCr(line: string): string {
+        if (line.endsWith('\r')) {
+            return line.substring(0, line.length - 1)
+        }
+        return line
+    }
+
+    private handleLine(line: string, out: Array<string>) {
+        if (line.length == 0) {
+            return
+        }
+        if (line.startsWith('data:')) {
+            let payload = line.substring(5)
+            if (payload.startsWith(' ')) {
+                payload = payload.substring(1)
+            }
+            out.push(payload)
+        }
+    }
+}

@@ -1,0 +1,180 @@
+<template>
+    <view class="page">
+        <scroll-view class="content">
+            <view class="section">
+                <button class="btn" type="primary" :disabled="running" @click="runAllTests">运行全部合约测试</button>
+                <button class="btn" :disabled="running" @click="runVueUnitTests">仅运行 transport 单元测试</button>
+            </view>
+
+            <view v-for="(r, i) in allResults" :key="i" :class="r.pass ? 'row--pass' : 'row--fail'">
+                <text :class="r.pass ? 'row__tag--pass' : 'row__tag--fail'">{{ r.pass ? 'PASS' : 'FAIL' }}</text>
+                <text class="row__name">{{ r.label }}</text>
+                <text v-if="r.message.length > 0" class="row__msg">{{ r.message }}</text>
+            </view>
+
+            <view v-if="summary.length > 0" class="summary">
+                <text class="summary__text">{{ summary }}</text>
+            </view>
+        </scroll-view>
+    </view>
+</template>
+
+<script setup lang="uts">
+import { ref } from 'vue'
+import { runScenarios } from '@/tests/chat-scenarios'
+import { createSdkHarness } from '@/uni_modules/uts-ai-sdk/tests/contract-harness'
+import { createVueHarness } from '@/uni_modules/uts-ai-sdk-vue/tests/contract-harness'
+import { runTransportUnitTests } from '@/uni_modules/uts-ai-sdk-vue/tests/native-transport.test'
+
+interface TestRow {
+    label: string
+    pass: boolean
+    message: string
+}
+
+const allResults = ref<Array<TestRow>>([])
+const summary = ref('')
+const running = ref(false)
+
+const log = (line: string): void => {
+    console.log('[TEST] ' + line)
+}
+
+const runAllTests = (): void => {
+    doRunAll()
+}
+
+const doRunAll = async (): Promise<void> => {
+    running.value = true
+    const rows: Array<TestRow> = []
+
+    log('=== uts-ai-sdk（协议重写版）合约场景 ===')
+    const sdkResults = await runScenarios((): any => createSdkHarness())
+    for (let i = 0; i < sdkResults.length; i++) {
+        const r = sdkResults[i]
+        log(r.pass ? 'PASS ' + r.id + ' ' + r.name : 'FAIL ' + r.id + ' ' + r.name + ' :: ' + r.message)
+        rows.push({ label: 'uts-ai-sdk · ' + r.id + ' ' + r.name, pass: r.pass, message: r.message })
+    }
+
+    log('=== uts-ai-sdk-vue（@ai-sdk/vue + transport 版）合约场景 ===')
+    const vueResults = await runScenarios((): any => createVueHarness())
+    for (let i = 0; i < vueResults.length; i++) {
+        const r = vueResults[i]
+        log(r.pass ? 'PASS ' + r.id + ' ' + r.name : 'FAIL ' + r.id + ' ' + r.name + ' :: ' + r.message)
+        rows.push({ label: 'uts-ai-sdk-vue · ' + r.id + ' ' + r.name, pass: r.pass, message: r.message })
+    }
+
+    log('=== uts-ai-sdk-vue transport 单元测试 ===')
+    const unitResults = await runTransportUnitTests()
+    for (let i = 0; i < unitResults.length; i++) {
+        const r = unitResults[i]
+        log(r.pass ? 'PASS unit ' + r.name : 'FAIL unit ' + r.name + ' :: ' + r.message)
+        rows.push({ label: 'uts-ai-sdk-vue · unit ' + r.name, pass: r.pass, message: r.message })
+    }
+
+    allResults.value = rows
+
+    let passCount = 0
+    for (let i = 0; i < rows.length; i++) {
+        if (rows[i].pass) passCount++
+    }
+    summary.value = '结果：' + passCount.toString() + '/' + rows.length.toString() + ' 通过'
+    log('SUMMARY ' + summary.value)
+    running.value = false
+}
+
+const runVueUnitTests = (): void => {
+    doRunUnit()
+}
+
+const doRunUnit = async (): Promise<void> => {
+    running.value = true
+    const rows: Array<TestRow> = []
+    const unitResults = await runTransportUnitTests()
+    for (let i = 0; i < unitResults.length; i++) {
+        const r = unitResults[i]
+        log(r.pass ? 'PASS unit ' + r.name : 'FAIL unit ' + r.name + ' :: ' + r.message)
+        rows.push({ label: 'uts-ai-sdk-vue · unit ' + r.name, pass: r.pass, message: r.message })
+    }
+    allResults.value = rows
+    let passCount = 0
+    for (let i = 0; i < rows.length; i++) {
+        if (rows[i].pass) passCount++
+    }
+    summary.value = '结果：' + passCount.toString() + '/' + rows.length.toString() + ' 通过'
+    running.value = false
+}
+</script>
+
+<style>
+    .page {
+        flex: 1;
+        background-color: #F5F6FA;
+    }
+
+    .content {
+        flex: 1;
+        padding: 24rpx;
+    }
+
+    .section {
+        margin-bottom: 24rpx;
+    }
+
+    .btn {
+        margin-top: 12rpx;
+        margin-bottom: 12rpx;
+    }
+
+    .row--pass {
+        margin-top: 12rpx;
+        padding: 16rpx;
+        border-radius: 12rpx;
+        background-color: #F0FBF4;
+    }
+
+    .row--fail {
+        margin-top: 12rpx;
+        padding: 16rpx;
+        border-radius: 12rpx;
+        background-color: #FFF0F0;
+    }
+
+    .row__tag--pass {
+        font-size: 26rpx;
+        font-weight: bold;
+        color: #4CD964;
+        margin-right: 12rpx;
+    }
+
+    .row__tag--fail {
+        font-size: 26rpx;
+        font-weight: bold;
+        color: #DD524D;
+        margin-right: 12rpx;
+    }
+
+    .row__name {
+        font-size: 26rpx;
+        color: #333333;
+    }
+
+    .row__msg {
+        margin-top: 8rpx;
+        font-size: 24rpx;
+        color: #DD524D;
+    }
+
+    .summary {
+        margin-top: 24rpx;
+        padding: 20rpx;
+        border-radius: 12rpx;
+        background-color: #FFFFFF;
+    }
+
+    .summary__text {
+        font-size: 30rpx;
+        font-weight: bold;
+        color: #333333;
+    }
+</style>

@@ -1,0 +1,124 @@
+/**
+ * uts-ai-sdk 跨平台 API 契约
+ *
+ * 本插件是 @ai-sdk/vue v5（Chat 类 + UIMessage + UI Message Stream）在
+ * uni-app x 蒸汽模式下的等价实现，支持 web(H5) 与 app-android。
+ *
+ * 注意：interface.uts 中 export 的 interface 供插件内部 uts 文件与 HBuilderX
+ * 类型提示使用；页面请从插件根目录引入 API（import { createChat } from
+ * '@/uni_modules/uts-ai-sdk'），或直接使用 composables/useChat.uts 响应式封装。
+ */
+
+/** 会话状态（对齐 @ai-sdk v5 ChatStatus） */
+export type ChatStatus = 'ready' | 'submitted' | 'streaming' | 'error'
+
+/**
+ * 消息部件（v0.1 支持 text / reasoning，字段与 AI SDK UIMessagePart 对齐）
+ * 注意：用 class 而非 interface，保证 uts2kt（Kotlin 目标）可用构造器创建
+ */
+export class UIMessagePart {
+    /** 部件类型：'text' | 'reasoning' */
+    type: string
+    /** 部件文本内容 */
+    text: string
+    constructor(type: string, text: string) {
+        this.type = type
+        this.text = text
+    }
+}
+
+/** UI 消息（对齐 @ai-sdk v5 UIMessage 的核心字段） */
+export class UIMessage {
+    id: string
+    /** 'user' | 'assistant' | 'system' */
+    role: string
+    parts: Array<UIMessagePart>
+    constructor(id: string, role: string, parts: Array<UIMessagePart>) {
+        this.id = id
+        this.role = role
+        this.parts = parts
+    }
+}
+
+/** 错误摘要（跨语言事件携带，错误码见 unierror.uts） */
+export class ChatErrorInfo {
+    code: number
+    message: string
+    constructor(code: number, message: string) {
+        this.code = code
+        this.message = message
+    }
+}
+
+/**
+ * 传输层配置（class：供 uts2kt 目标构造；由 core/parseChatOptions 从 UTSJSONObject 解析构建）
+ */
+export class ChatTransportConfig {
+    /**
+     * 服务端端点，返回 AI SDK v5 UI Message Stream（SSE）。
+     * 传 'mock' 时使用插件内置的离线模拟传输，无需后端即可联调。
+     */
+    api: string
+    /** 额外请求头，如 { "Authorization": "Bearer xxx" }；可为 null */
+    headers: UTSJSONObject | null
+    /** 额外请求体字段（顶层合并到请求 JSON），如 { "model": "gpt-4o" }；可为 null */
+    body: UTSJSONObject | null
+    constructor(api: string, headers: UTSJSONObject | null, body: UTSJSONObject | null) {
+        this.api = api
+        this.headers = headers
+        this.body = body
+    }
+}
+
+/** 创建会话选项（class；由 core/parseChatOptions 从 UTSJSONObject 解析构建） */
+export class ChatOptions {
+    /** 会话 id，留空自动生成 */
+    id: string
+    transport: ChatTransportConfig
+    /** 初始消息（历史会话恢复），可为 null */
+    initialMessages: Array<UIMessage> | null
+    constructor(id: string, transport: ChatTransportConfig, initialMessages: Array<UIMessage> | null) {
+        this.id = id
+        this.transport = transport
+        this.initialMessages = initialMessages
+    }
+}
+
+/** 状态变化事件：每次消息/状态变更都会全量快照推送 */
+export class ChatStateEvent {
+    status: ChatStatus
+    messages: Array<UIMessage>
+    error: ChatErrorInfo | null
+    constructor(status: ChatStatus, messages: Array<UIMessage>, error: ChatErrorInfo | null) {
+        this.status = status
+        this.messages = messages
+        this.error = error
+    }
+}
+
+export type ChatStateListener = (event: ChatStateEvent) => void
+
+/** 会话实例（对齐 @ai-sdk v5 Chat 类的核心方法） */
+export interface ChatSession {
+    getId(): string
+    /** 追加一条 user 消息并请求流式回复 */
+    sendMessage(text: string): void
+    /** 重新生成：移除最后一条 assistant 回复，重发最后一条 user 消息 */
+    regenerate(): void
+    /** 中断当前流式输出 */
+    stop(): void
+    /** 清空会话 */
+    clear(): void
+    getMessages(): Array<UIMessage>
+    getStatus(): ChatStatus
+    /** 注册状态监听；注册时会立即收到一次当前快照 */
+    onStateChange(listener: ChatStateListener): void
+}
+
+/**
+ * 创建会话。
+ * 参数用 UTSJSONObject 而非 ChatOptions：uts2js（蒸汽模式 js 引擎）调用原生插件时，
+ * 普通对象不会自动转换为 interface 类型参数（会抛 ClassCastException），
+ * 因此公开 API 收通用对象，由各平台实现通过 core/parseChatOptions 解析。
+ */
+export type CreateChat = (options: UTSJSONObject) => ChatSession
