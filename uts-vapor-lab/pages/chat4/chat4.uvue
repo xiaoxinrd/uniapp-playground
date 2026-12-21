@@ -7,10 +7,25 @@
                     :key="msg.id"
                     :class="msg.role == 'user' ? 'bubble--user' : 'bubble--assistant'">
                     <text :class="msg.role == 'user' ? 'bubble__role--user' : 'bubble__role--assistant'">{{ msg.role == 'user' ? '我' : 'AI' }}</text>
-                    <view v-for="(part, pi) in msg.parts" :key="pi" class="bubble__part">
-                        <text v-if="part.type == 'text'" :class="msg.role == 'user' ? 'bubble__text--user' : 'bubble__text--assistant'">{{ part.text }}</text>
-                        <text v-else-if="part.type == 'reasoning'" class="bubble__reasoning">{{ part.text }}</text>
-                    </view>
+                    <!-- 渲染方法对齐 uniapp-ai x：推理 = 可折叠区 + flatten 文本；正文 = flatten 文本 -->
+                    <template v-if="msg.role == 'assistant'">
+                        <view v-if="reasoningOf(msg).length > 0" class="bubble__think">
+                            <view class="bubble__think-header" @click.stop="hideThink = !hideThink">
+                                <text class="bubble__think-title" flatten>深度思考</text>
+                            </view>
+                            <view :class="hideThink ? 'bubble__think-body--hide' : 'bubble__think-body'">
+                                <text class="bubble__reasoning" flatten>{{ reasoningOf(msg) }}</text>
+                            </view>
+                        </view>
+                        <view class="bubble__part">
+                            <text class="bubble__text--assistant" flatten>{{ textOf(msg) }}</text>
+                        </view>
+                    </template>
+                    <template v-else>
+                        <view class="bubble__part">
+                            <text class="bubble__text--user" flatten>{{ textOf(msg) }}</text>
+                        </view>
+                    </template>
                 </view>
                 <view v-if="chat.status == 'submitted'" class="hint">
                     <text class="hint__text">思考中…</text>
@@ -43,10 +58,14 @@
 </template>
 
 <script setup lang="uts">
+import { ref, watch } from 'vue'
 import { useChat } from '@/uni_modules/uts-ai-sdk/composables'
 
 /**
  * uts-ai-sdk（二代）演示：官方 Chat 类用法 + 预设 lucis-openai transport。
+ * 消息渲染方法对齐 uniapp-ai x：
+ * - 推理 = 可折叠区 + <text flatten>（Android 上普通 text 原地更新会截断，flatten 是官方工程的解法）
+ * - 正文 = <text flatten>
  * 链路：页面 → ChatTransport（OpenAI 协议内置）→ lucis-sse 原生层 → /api/llm/chat 代理 → 智谱等上游。
  * 启动：node server/mock-stream-server.mjs（.env 配 key）；模拟器需 adb reverse tcp:8787 tcp:8787。
  */
@@ -58,6 +77,7 @@ const chat = useChat({
 })
 
 const inputText = ref('')
+const hideThink = ref(false)
 
 const busy = computed((): boolean => {
     return chat.status == 'submitted' || chat.status == 'streaming'
@@ -66,6 +86,52 @@ const busy = computed((): boolean => {
 const errorText = computed((): string => {
     const e = chat.error
     return e != null && e.message != null ? e.message : ''
+})
+
+/** 聚合一条消息的 reasoning 部件（模板方法调用，每次渲染重新求值，不依赖列表项 diff） */
+function reasoningOf(msg: any): string {
+    let out = ''
+    const parts = msg.parts
+    for (let i = 0; i < parts.length; i++) {
+        const p = parts[i]
+        if (p.type == 'reasoning' && p.text != null) {
+            out += p.text
+        }
+    }
+    return out
+}
+
+/** 聚合一条消息的 text 部件 */
+function textOf(msg: any): string {
+    let out = ''
+    const parts = msg.parts
+    for (let i = 0; i < parts.length; i++) {
+        const p = parts[i]
+        if (p.type == 'text' && p.text != null) {
+            out += p.text
+        }
+    }
+    return out
+}
+
+// 数据探针：流结束时输出最终部件与长度，区分「数据截断」与「渲染截断」
+watch(() => chat.status, (s) => {
+    if (s == 'ready' && chat.messages.length > 0) {
+        const last = chat.messages[chat.messages.length - 1]
+        const types: Array<string> = []
+        let rLen = 0
+        let tLen = 0
+        for (let i = 0; i < last.parts.length; i++) {
+            const p = last.parts[i]
+            types.push(p.type)
+            if (p.type == 'reasoning') {
+                rLen += (p.text != null ? p.text : '').length
+            } else if (p.type == 'text') {
+                tLen += (p.text != null ? p.text : '').length
+            }
+        }
+        console.log('[chat4] final parts=' + types.join(',') + ' reasoningLen=' + rLen + ' textLen=' + tLen)
+    }
 })
 
 const onSend = (): void => {
@@ -144,10 +210,34 @@ const onClear = (): void => {
         color: #333333;
     }
 
+    .bubble__think {
+        margin-top: 8rpx;
+        padding: 12rpx;
+        border-radius: 12rpx;
+        background-color: #F7F8FA;
+    }
+
+    .bubble__think-header {
+        padding: 4rpx 0;
+    }
+
+    .bubble__think-title {
+        font-size: 24rpx;
+        color: #8A8A8A;
+        font-weight: bold;
+    }
+
+    .bubble__think-body {
+        margin-top: 8rpx;
+    }
+
+    .bubble__think-body--hide {
+        display: none;
+    }
+
     .bubble__reasoning {
         font-size: 24rpx;
         color: #B0B0B0;
-        font-style: italic;
     }
 
     .hint {
