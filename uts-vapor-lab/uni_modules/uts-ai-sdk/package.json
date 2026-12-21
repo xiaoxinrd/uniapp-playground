@@ -1,0 +1,43 @@
+{
+  "id": "uts-ai-sdk",
+  "displayName": "uts-ai-sdk",
+  "version": "0.1.0",
+  "description": "@ai-sdk/vue 官方行为对齐的 uni-app x 适配层：polyfill + 官方 Chat 签名的 useChat + 预设 ChatTransport（lucis-sse 驱动，UI Message Stream 协议内置）；SSE 层可整体替换（官方 ChatTransport 标准扩展点）",
+  "keywords": [
+    "uts",
+    "ai-sdk",
+    "chat-transport",
+    "sse",
+    "stream",
+    "chat"
+  ],
+  "repository": "",
+  "engines": {
+    "HBuilderX": "^5.21.0"
+  },
+  "dcloudext": {
+    "type": "uts",
+    "sale": {
+      "regular": { "price": "0.00" },
+      "sourcecode": { "price": "0.00" }
+    },
+    "contact": { "qq": "" },
+    "declaration": {
+      "ads": "无",
+      "data": "插件不采集任何数据",
+      "permissions": "无（Android 端联网依赖 lucis-sse 插件声明）"
+    },
+    "npmurl": ""
+  },
+  "uni_modules": {
+    "dependencies": ["lucis-sse"],
+    "encrypt": [],
+    "compatibility": {
+      "uni-app-x": {
+        "web": "y",
+        "app-android": "y"
+      }
+    },
+    "uni-ext-api": {}
+  }
+}

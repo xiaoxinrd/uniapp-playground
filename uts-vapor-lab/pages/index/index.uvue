@@ -15,6 +15,10 @@
                 <text class="entry__name">uts-ai-sdk-vue · 真实 LLM（OpenAI 兼容协议）</text>
                 <text class="entry__desc">经本机 /api/llm/chat 代理直连智谱等 OpenAI 兼容上游，需先启动 mock-stream-server</text>
             </view>
+            <view class="entry" @click="goChat4">
+                <text class="entry__name">uts-ai-sdk · 二代（官方 Chat 签名 + lucis-sse）</text>
+                <text class="entry__desc">useChat 返回官方 Chat 实例，预设 lucis-openai transport 直连真实 LLM</text>
+            </view>
             <view class="entry" @click="goTests">
                 <text class="entry__name">插件合约测试</text>
                 <text class="entry__desc">合约场景 + transport 单元测试 + SSE 协议层单元测试</text>
@@ -47,6 +51,12 @@ const goChat2 = (): void => {
 const goChat3 = (): void => {
     uni.navigateTo({
         url: '/pages/chat3/chat3'
+    })
+}
+
+const goChat4 = (): void => {
+    uni.navigateTo({
+        url: '/pages/chat4/chat4'
     })
 }
 

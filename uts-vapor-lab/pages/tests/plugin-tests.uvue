@@ -4,6 +4,7 @@
             <view class="section">
                 <button class="btn" type="primary" :disabled="running" @click="runAllTests">运行全部合约测试</button>
                 <button class="btn" :disabled="running" @click="runVueUnitTests">仅运行 transport 单元测试</button>
+                <button class="btn" :disabled="running" @click="runSdk2Tests">运行 uts-ai-sdk（二代）测试</button>
                 <button class="btn" :disabled="running" @click="runRealLlm">运行真实 LLM 测试（真桥 + 真网络）</button>
                 <text class="section__hint">真实 LLM 测试前置：启动 server/mock-stream-server.mjs（.env 配 key）；模拟器/真机需 adb reverse tcp:8787 tcp:8787</text>
             </view>
@@ -28,6 +29,9 @@ import { createVueHarness } from '@/uni_modules/uts-ai-sdk-vue/tests/contract-ha
 import { runTransportUnitTests } from '@/uni_modules/uts-ai-sdk-vue/tests/native-transport.test'
 import { runSseProtocolTests } from '@/uni_modules/uts-ai-sdk-vue/tests/sse-protocol.test'
 import { runRealLlmTests } from '@/uni_modules/uts-ai-sdk-vue/tests/real-llm.test'
+import { runScenarios as runSdk2Scenarios } from '@/uni_modules/uts-ai-sdk/tests/chat-scenarios'
+import { createSdkHarness as createSdk2Harness } from '@/uni_modules/uts-ai-sdk/tests/contract-harness'
+import { runTransportUnitTests as runSdk2TransportTests } from '@/uni_modules/uts-ai-sdk/tests/transport.test'
 
 interface TestRow {
     label: string
@@ -88,6 +92,39 @@ const doRunAll = async (): Promise<void> => {
 
 const runVueUnitTests = (): void => {
     doRunUnit()
+}
+
+const runSdk2Tests = (): void => {
+    doRunSdk2()
+}
+
+const doRunSdk2 = async (): Promise<void> => {
+    running.value = true
+    const rows: Array<TestRow> = []
+
+    log('=== uts-ai-sdk（官方对齐版）合约场景 ===')
+    const sdk2Results = await runSdk2Scenarios((): any => createSdk2Harness())
+    for (let i = 0; i < sdk2Results.length; i++) {
+        const r = sdk2Results[i]
+        log(r.pass ? 'PASS ' + r.id + ' ' + r.name : 'FAIL ' + r.id + ' ' + r.name + ' :: ' + r.message)
+        rows.push({ label: 'uts-ai-sdk · ' + r.id + ' ' + r.name, pass: r.pass, message: r.message })
+    }
+
+    log('=== uts-ai-sdk transport 单元测试 ===')
+    const sdk2Unit = await runSdk2TransportTests()
+    for (let i = 0; i < sdk2Unit.length; i++) {
+        const r = sdk2Unit[i]
+        log(r.pass ? 'PASS unit ' + r.name : 'FAIL unit ' + r.name + ' :: ' + r.message)
+        rows.push({ label: 'uts-ai-sdk · unit ' + r.name, pass: r.pass, message: r.message })
+    }
+
+    allResults.value = rows
+    let passCount = 0
+    for (let i = 0; i < rows.length; i++) {
+        if (rows[i].pass) passCount++
+    }
+    summary.value = '结果：' + passCount.toString() + '/' + rows.length.toString() + ' 通过'
+    running.value = false
 }
 
 const runRealLlm = (): void => {

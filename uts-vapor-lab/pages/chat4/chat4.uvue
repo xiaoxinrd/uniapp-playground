@@ -1,0 +1,201 @@
+<template>
+    <view class="page">
+        <scroll-view class="msg-list">
+            <view class="msg-list__inner">
+                <view
+                    v-for="(msg, index) in chat.messages"
+                    :key="msg.id"
+                    :class="msg.role == 'user' ? 'bubble--user' : 'bubble--assistant'">
+                    <text :class="msg.role == 'user' ? 'bubble__role--user' : 'bubble__role--assistant'">{{ msg.role == 'user' ? '我' : 'AI' }}</text>
+                    <view v-for="(part, pi) in msg.parts" :key="pi" class="bubble__part">
+                        <text v-if="part.type == 'text'" :class="msg.role == 'user' ? 'bubble__text--user' : 'bubble__text--assistant'">{{ part.text }}</text>
+                        <text v-else-if="part.type == 'reasoning'" class="bubble__reasoning">{{ part.text }}</text>
+                    </view>
+                </view>
+                <view v-if="chat.status == 'submitted'" class="hint">
+                    <text class="hint__text">思考中…</text>
+                </view>
+                <view v-if="errorText.length > 0" class="error">
+                    <text class="error__text">{{ errorText }}</text>
+                </view>
+                <view v-if="chat.messages.length == 0 && errorText.length == 0" class="hint">
+                    <text class="hint__text">uts-ai-sdk（官方 Chat 签名）+ 预设 lucis-openai transport，经本机 /api/llm/chat 代理</text>
+                </view>
+            </view>
+        </scroll-view>
+
+        <view class="toolbar">
+            <button class="toolbar__btn" size="mini" type="primary" :disabled="busy" @click="onSend">发送</button>
+            <button class="toolbar__btn" size="mini" :disabled="!busy" @click="onStop">停止</button>
+            <button class="toolbar__btn" size="mini" :disabled="busy" @click="onRegenerate">重新生成</button>
+            <button class="toolbar__btn" size="mini" @click="onClear">清空</button>
+        </view>
+
+        <view class="input-bar">
+            <input
+                class="input-bar__input"
+                v-model="inputText"
+                placeholder="输入消息开始对话"
+                confirm-type="send"
+                @confirm="onSend" />
+        </view>
+    </view>
+</template>
+
+<script setup lang="uts">
+import { useChat } from '@/uni_modules/uts-ai-sdk/composables'
+
+/**
+ * uts-ai-sdk（二代）演示：官方 Chat 类用法 + 预设 lucis-openai transport。
+ * 链路：页面 → ChatTransport（OpenAI 协议内置）→ lucis-sse 原生层 → /api/llm/chat 代理 → 智谱等上游。
+ * 启动：node server/mock-stream-server.mjs（.env 配 key）；模拟器需 adb reverse tcp:8787 tcp:8787。
+ */
+const API_URL = 'http://127.0.0.1:8787/api/llm/chat'
+
+const chat = useChat({
+    api: API_URL,
+    onError: null
+})
+
+const inputText = ref('')
+
+const busy = computed((): boolean => {
+    return chat.status == 'submitted' || chat.status == 'streaming'
+})
+
+const errorText = computed((): string => {
+    const e = chat.error
+    return e != null && e.message != null ? e.message : ''
+})
+
+const onSend = (): void => {
+    const t = inputText.value.trim()
+    if (t.length == 0) {
+        return
+    }
+    chat.sendMessage({ text: t })
+    inputText.value = ''
+}
+
+const onStop = (): void => {
+    chat.stop()
+}
+
+const onRegenerate = (): void => {
+    chat.regenerate()
+}
+
+const onClear = (): void => {
+    chat.messages = []
+}
+</script>
+
+<style>
+    .page {
+        flex: 1;
+        background-color: #F5F6FA;
+    }
+
+    .msg-list {
+        flex: 1;
+    }
+
+    .msg-list__inner {
+        padding: 24rpx;
+    }
+
+    .bubble--user {
+        margin-bottom: 24rpx;
+        padding: 20rpx;
+        border-radius: 16rpx;
+        background-color: #E3F2FD;
+    }
+
+    .bubble--assistant {
+        margin-bottom: 24rpx;
+        padding: 20rpx;
+        border-radius: 16rpx;
+        background-color: #FFFFFF;
+    }
+
+    .bubble__role--user {
+        font-size: 24rpx;
+        color: #1976D2;
+        margin-bottom: 8rpx;
+    }
+
+    .bubble__role--assistant {
+        font-size: 24rpx;
+        color: #999999;
+        margin-bottom: 8rpx;
+    }
+
+    .bubble__part {
+        margin-top: 8rpx;
+    }
+
+    .bubble__text--user {
+        font-size: 28rpx;
+        color: #333333;
+    }
+
+    .bubble__text--assistant {
+        font-size: 28rpx;
+        color: #333333;
+    }
+
+    .bubble__reasoning {
+        font-size: 24rpx;
+        color: #B0B0B0;
+        font-style: italic;
+    }
+
+    .hint {
+        margin-top: 40rpx;
+    }
+
+    .hint__text {
+        font-size: 26rpx;
+        color: #999999;
+        text-align: center;
+    }
+
+    .error {
+        margin-top: 24rpx;
+        padding: 16rpx;
+        border-radius: 12rpx;
+        background-color: #FFF0F0;
+    }
+
+    .error__text {
+        font-size: 26rpx;
+        color: #DD524D;
+    }
+
+    .toolbar {
+        flex-direction: row;
+        padding: 12rpx 24rpx;
+        background-color: #FFFFFF;
+        border-top-width: 1rpx;
+        border-top-color: #EEEEEE;
+    }
+
+    .toolbar__btn {
+        margin-right: 16rpx;
+    }
+
+    .input-bar {
+        flex-direction: row;
+        padding: 16rpx 24rpx;
+        background-color: #FFFFFF;
+    }
+
+    .input-bar__input {
+        flex: 1;
+        height: 72rpx;
+        padding: 0 24rpx;
+        border-radius: 36rpx;
+        background-color: #F5F6FA;
+        font-size: 28rpx;
+    }
+</style>

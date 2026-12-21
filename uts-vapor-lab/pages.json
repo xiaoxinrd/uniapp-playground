@@ -19,6 +19,12 @@
             }
         },
         {
+            "path": "pages/chat4/chat4",
+            "style": {
+                "navigationBarTitleText": "AI 对话测试（uts-ai-sdk 二代）"
+            }
+        },
+        {
             "path": "pages/tests/plugin-tests",
             "style": {
                 "navigationBarTitleText": "插件合约测试"
