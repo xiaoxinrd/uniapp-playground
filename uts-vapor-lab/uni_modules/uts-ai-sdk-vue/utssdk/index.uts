@@ -1,28 +1,35 @@
 /**
- * uts-ai-sdk-vue 跨平台入口（原生传输桥）
+ * uts-ai-sdk-vue 原生传输桥入口（平台分发）
  *
  * 页面/transport 引入方式（只能引入到插件根目录）：
- *   import { startChatStream, stopChatStream } from '@/uni_modules/uts-ai-sdk-vue'
+ *   import { startChatStream, stopChatStream, pollBridgeEvents } from '@/uni_modules/uts-ai-sdk-vue'
+ *
+ * 平台分发（无感）：内部按条件编译自动选择目标平台实现，
+ * 页面代码零平台分支——web → ./web/index.uts（fetch），app-android → ./app-android/index.uts（HttpURLConnection）。
+ *
+ * ⚠️ useChat 等业务 API 不在本入口暴露（app-android 端本文件编译为 Kotlin，
+ * 无法编译 @ai-sdk/vue 等 npm js 依赖），统一从 js 层桶入口导入：
+ *   import { useChat, UniNativeChatTransport, ... } from '@/uni_modules/uts-ai-sdk-vue/composables'
  *
  * 当前支持平台：web(H5)、app-android；iOS / 鸿蒙尚未实现。
  */
-import { StartChatStream, StopChatStream, ChatStreamListener } from './interface.uts'
+import { StartChatStream, StopChatStream, ChatStreamListener, PollBridgeEvents } from './interface.uts'
 
 // #ifdef WEB
-import { startChatStream as startChatStreamWeb, stopChatStream as stopChatStreamWeb } from './web/index.uts'
+import { startChatStream as startChatStreamWeb, stopChatStream as stopChatStreamWeb, pollBridgeEvents as pollBridgeEventsWeb } from './web/index.uts'
 // #endif
 
 // #ifdef APP-ANDROID
-import { startChatStream as startChatStreamAndroid, stopChatStream as stopChatStreamAndroid } from './app-android/index.uts'
+import { startChatStream as startChatStreamAndroid, stopChatStream as stopChatStreamAndroid, pollBridgeEvents as pollBridgeEventsAndroid } from './app-android/index.uts'
 // #endif
 
-export const startChatStream: StartChatStream = function (options: UTSJSONObject, listener: ChatStreamListener): string {
+export const startChatStream: StartChatStream = function (api: string, headersJson: string | null, body: string, listener: ChatStreamListener): string {
     // #ifdef WEB
-    return startChatStreamWeb(options, listener)
+    return startChatStreamWeb(api, headersJson, body, listener)
     // #endif
 
     // #ifdef APP-ANDROID
-    return startChatStreamAndroid(options, listener)
+    return startChatStreamAndroid(api, headersJson, body, listener)
     // #endif
 }
 
@@ -33,5 +40,15 @@ export const stopChatStream: StopChatStream = function (streamId: string): void 
 
     // #ifdef APP-ANDROID
     stopChatStreamAndroid(streamId)
+    // #endif
+}
+
+export const pollBridgeEvents: PollBridgeEvents = function (streamId: string): string {
+    // #ifdef WEB
+    return pollBridgeEventsWeb(streamId)
+    // #endif
+
+    // #ifdef APP-ANDROID
+    return pollBridgeEventsAndroid(streamId)
     // #endif
 }

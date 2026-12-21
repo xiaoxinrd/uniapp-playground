@@ -1,3 +1,6 @@
 unpackage/
 node_modules/
 .hbuilderx/
+
+# Local env files
+.env

@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ideation：把 assistant-ui 的 Vue 版迁移到 uni-app x 蒸汽模式</title>
+<style>
+:root{
+  --bg:#fafaf9; --card:#ffffff; --ink:#1f2328; --muted:#5b6570; --line:#d9dde2;
+  --tint:#eaf1f8; --tint-ink:#1f4e8c; --soft:#f3f4f6;
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);
+  font:16px/1.75 "PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",system-ui,-apple-system,"Segoe UI",sans-serif}
+code{font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",Menlo,monospace;font-size:.88em;
+  background:var(--soft);padding:.08em .35em;border-radius:4px}
+a{color:var(--tint-ink)}
+.col{max-width:46rem;margin:0 auto;padding:0 1.25rem}
+.wide{max-width:76rem;margin:0 auto;padding:0 1.25rem}
+h1{font-size:1.75rem;line-height:1.35;margin:.6rem 0 .4rem;font-weight:700}
+h2{font-size:1.4rem;margin:0 0 .3rem;font-weight:700;padding-top:.6rem;border-top:1px solid var(--line)}
+h3{font-size:1.12rem;line-height:1.5;margin:0 0 .5rem;font-weight:700}
+h4{font-size:1.04rem;margin:1.2rem 0 .3rem;font-weight:700}
+p{margin:.55rem 0}
+ul,ol{padding-left:1.4rem;margin:.4rem 0}
+li{margin:.2rem 0}
+.eyebrow{color:var(--muted);font-size:.9rem;margin:0 0 1rem}
+.section{margin-bottom:2.5rem}
+.header-focus{font-size:.95rem;color:var(--muted)}
+.header-date{color:var(--muted);margin:0}
+.doc-meta{margin:1rem auto .5rem}
+.doc-meta summary{cursor:pointer;color:var(--muted);font-size:.9rem}
+.doc-meta dl{display:grid;grid-template-columns:max-content 1fr;gap:.15rem 1rem;font-size:.9rem;margin:.5rem 0 0}
+.doc-meta dt{color:var(--muted)}
+.doc-meta dd{margin:0}
+.jump{display:flex;flex-wrap:wrap;gap:.4rem .5rem;list-style:none;padding:0;margin:.75rem 0 1.1rem}
+.jump li a{display:inline-block;padding:.15rem .65rem;border:1px solid var(--line);border-radius:999px;background:var(--card);
+  color:var(--ink);text-decoration:none;font-size:.9rem}
+.jump li a:hover{background:var(--soft)}
+.chip{display:inline-block;padding:.05rem .6rem;border-radius:999px;background:var(--tint);color:var(--tint-ink);
+  font-size:.85rem;margin:0 .3rem .4rem 0}
+.chip.neutral{background:var(--soft);color:var(--muted)}
+.idea{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:1.1rem 1.35rem;margin:0 0 1.25rem;
+  scroll-margin-top:1rem}
+.fields{display:grid;grid-template-columns:11.75rem 1fr;gap:.5rem 1rem;margin:.6rem 0 0}
+.fields dt{font-weight:700;color:var(--muted);font-size:.9rem;padding-top:.2rem}
+.fields dd{margin:0;max-width:44rem}
+.fields dd ul,.fields dd ol{margin:.15rem 0}
+figure.diagram{margin:1rem 0 0;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:.75rem}
+.svg-scroll{overflow-x:auto}
+figure.diagram svg{display:block;width:100%;min-width:640px;max-width:780px;height:auto}
+figcaption{color:var(--muted);font-size:.88rem;margin-top:.45rem;max-width:44rem}
+svg .bx{fill:var(--soft);stroke:var(--line);stroke-width:1}
+svg .bx.hl{fill:var(--tint);stroke:#b9cde6}
+svg .tx{fill:var(--ink);font-size:13px;text-anchor:middle}
+svg .tx.soft{fill:var(--muted);font-size:12px}
+svg .lbl{fill:var(--muted);font-size:12px}
+svg .lbl.end{text-anchor:end}
+svg .lbl.mid{text-anchor:middle}
+svg .ax{stroke:var(--muted);stroke-width:1.2}
+svg .cn{stroke:var(--muted);stroke-width:1.2;fill:none}
+svg .cn.dash{stroke-dasharray:5 4}
+svg .ah{fill:var(--muted)}
+svg .dot{fill:var(--tint-ink)}
+.table-wrap{overflow-x:auto;margin:.75rem 0}
+table{border-collapse:collapse;width:100%;font-size:.92rem;background:var(--card)}
+th,td{border:1px solid var(--line);padding:.4rem .65rem;vertical-align:top;text-align:left}
+th{background:var(--soft)}
+td.num{width:2.6rem;text-align:right;white-space:nowrap;color:var(--muted)}
+.sources{font-size:.92rem}
+.sources li{margin:.15rem 0}
+.composition-signal{max-width:46rem;margin:2rem auto 2.5rem;padding:0 1.25rem;color:var(--muted);font-size:.88rem}
+@media (max-width:640px){
+  .fields{grid-template-columns:1fr}
+  .fields dd{max-width:none}
+  h1{font-size:1.4rem}
+}
+</style>
+</head>
+<body>
+
+<header class="col">
+  <h1>Ideation：把 assistant-ui 的 Vue 版迁移到 uni-app x 蒸汽模式</h1>
+  <p class="header-date"><time datetime="2026-12-21">2026-12-21</time></p>
+  <p class="header-focus"><strong>Focus：</strong>考虑将 assistant-ui 的 vue 版本迁移到 uniapp 的蒸汽模式， 然后我本地已经实现了 ai sdk 的 uniapp 蒸汽模式化 就是这个 uts-ai-sdk-vue ， 你调研一下方案， 然后 用本地本地的这个 uts-ai-sdk-vue 这作为核心的 ai协议方案； 要求 迁移过来的组件库 和 uts-ai-sdk-vue 要先定义好怎么组合，还要考虑 uts-ai-sdk-vue 后续如果修改怎么（后续的修改也是必定要继续 ai sdk 的 uimessage 协议的）； 你调研一下可行性</p>
+</header>
+
+<details class="doc-meta col">
+  <summary>Document metadata</summary>
+  <dl>
+    <dt>topic</dt><dd>assistant-ui-vapor-migration</dd>
+    <dt>mode</dt><dd>repo-grounded</dd>
+  </dl>
+</details>
+
+<main>
+
+<section id="grounding-context" class="wide section">
+  <h2>Grounding Context</h2>
+  <p class="eyebrow">Codebase Context · 代码库上下文</p>
+
+  <h4>仓库事实（路径相对仓库根）</h4>
+  <ul>
+    <li><strong>uts-ai-sdk-vue v0.2.0</strong>：路线是「<code>@ai-sdk/vue</code> 原包 <code>Chat</code> + 自定义 <code>ChatTransport</code>」。原生桥只做哑传输（网络 + WHATWG SSE 分帧 + 中断），插件根 <code>utssdk/index.uts</code> 只暴露 <code>startChatStream</code> / <code>stopChatStream</code>，<code>useChat</code> 有意留在 <code>composables/</code>——app-android 端 <code>utssdk/</code> 会编译成 Kotlin，带不了 npm js 依赖。<code>ChatController</code>（<code>composables/useChat.ts:34-42</code>）是 <code>chat</code>（messages / status / error 为响应式 getter）加 <code>send / stop / regenerate / clear</code>，内部是 <code>new Chat({...})</code>（<code>:53-61</code>）。</li>
+    <li><strong>协议缝</strong>：<code>SseProtocolParser</code>（<code>composables/sse-protocol.ts:28-47</code>）可注入，所有协议最终都翻译成 <code>UIMessageChunk</code>；协议类型全部 <code>import … from 'ai'</code>（<code>composables/useChat.ts:13</code>、<code>composables/uni-chat-transport.ts:16</code>）。依赖挂在应用层：<code>ai ^5.0.0</code>、<code>@ai-sdk/vue ^2.0.0</code>（实装 5.0.301 / 2.0.301）。</li>
+    <li><strong>页面现状</strong>：<code>pages/chat2</code> 与 <code>pages/chat3</code> 全部手写且近乎重复；只渲染 <code>text</code> 与 <code>reasoning</code> 两种 part（<code>pages/chat3/chat3.uvue:10-13</code>），<code>busy</code> / <code>errorText</code> 每页重复手写（<code>:68-75</code>）。工程内没有 <code>components/</code> 目录，也没有配 easycom。</li>
+    <li><strong>测试资产</strong>：<code>tests/mock-bridge.ts</code>（与原生桥同契约的确定性回显，步骤只有文本流，<code>:50-61</code>）、<code>pages/tests/plugin-tests.uvue</code>（页面即测试床，H5 14/14 通过）。Android 模拟器跑 zod + ai 会 ANR，以真机为准。本机没有 HBuilderX，UTS / Kotlin 只能做逻辑级验证。</li>
+    <li><strong>可借力</strong>：<code>uni_modules/uni-ai-md</code>（原生流式 Markdown，Android arm64 + 鸿蒙，需自定义基座）、<code>uniapp-ai x/</code>（DCloud 官方蒸汽模式 AI 聊天套件参考）。</li>
+  </ul>
+
+  <h4>外部事实</h4>
+  <ul>
+    <li><strong>assistant-ui</strong>：四层——styled 组件 → 无样式 primitives → runtime → 后端，原则是「组件永不直接调后端，只读 runtime 状态、发 action」。核心已框架无关（<code>@assistant-ui/core</code> 0.3.43、<code>@assistant-ui/tap</code> 0.9.29）。Vue 版 <code>@assistant-ui/vue</code> 0.0.9（2026-10 首发，没有 minor），peer 是 <code>vue ^3.5.0</code> + <code>@types/react *</code>；它的 AI SDK 路径要求装 react，原文是「The AI SDK runtime calls React hooks from <code>@ai-sdk/react</code> inside such a resource, and tap runs them without rendering anything」。官方 React Native 与 Ink 迁移文档的结论是「runtime core 共享，只有 UI 层重写」。</li>
+    <li><strong>AI SDK</strong>：npm 上 <code>ai</code> 是 7.1.16，<code>@ai-sdk/vue</code> 是 4.0.206。v7 弃用了 <code>@ai-sdk/vue</code> 的 <code>Chat</code> 类（「continues to work as a deprecated export」），<code>image</code> part 归并为 <code>file</code>，新增 <code>reasoning-file</code>。UI message stream 自带版本头 <code>x-vercel-ai-ui-message-stream: v1</code>。</li>
+    <li><strong>蒸汽模式</strong>：仅组合式 API；逻辑层由 JS 驱动；CSS 只有简单类选择器，样式隔离 2.0。UTS 的联合类型只支持 <code>| null</code>、名义类型、没有 conditional / mapped / utility types——<code>UIMessage.parts</code> 的判别联合在 UTS 侧无法表达。<code>uni_modules/&lt;id&gt;/components/</code> + easycom + <code>.uvue</code> 的组件库路线已有 wot-ui-x、Nova UI 等多家跑通；uni-app x 生态里没有「headless + UIMessage 协议」的聊天组件库。</li>
+  </ul>
+
+  <h4>未实测项（本文一律当作假设）</h4>
+  <ul>
+    <li><code>@assistant-ui/core</code> / <code>tap</code> 能否在蒸汽逻辑层跑通。<code>@assistant-ui/tap@0.9.29</code> 确有 <code>./standalone-shim</code> 导出，但 Vue 文档里没有「把 react alias 到它」的官方建议。</li>
+    <li><code>.uvue</code> 用 <code>lang="uts"</code> 消费 npm TS 类型时的检查宽松度。</li>
+    <li>蒸汽模式下动态组件与 <code>provide / inject</code> 的支持情况。</li>
+    <li>流式 Markdown 的帧预算表现（没有任何基准测试）。</li>
+  </ul>
+
+  <h4>证据核实范围</h4>
+  <p>幸存方案引用的仓库行（<code>useChat.ts</code>、<code>index.ts</code>、<code>uni-chat-transport.ts</code>、<code>sse-protocol.ts</code>、<code>mock-bridge.ts</code>、<code>chat3.uvue</code>、<code>plugin-tests.uvue</code>、<code>uni-ai-md/README.md</code> 共 14 处）已独立抽查，逐行属实。原始候选并非逐条等深核实：其中 16 个共用同一读取上限，单条核实深度较低。下面两组来源区分了「直接核对过」与「调研所得、未二次核对」。</p>
+  <div class="sources">
+    <p><strong>已直接核对：</strong></p>
+    <ul>
+      <li><a href="https://registry.npmjs.org/@assistant-ui/vue/latest">npm：@assistant-ui/vue</a> · <a href="https://registry.npmjs.org/@assistant-ui/tap/latest">npm：@assistant-ui/tap</a> · <a href="https://registry.npmjs.org/ai/latest">npm：ai</a> · <a href="https://registry.npmjs.org/@ai-sdk/vue/latest">npm：@ai-sdk/vue</a></li>
+      <li><a href="https://www.assistant-ui.com/docs/architecture.md">assistant-ui：architecture</a> · <a href="https://www.assistant-ui.com/docs/vue/architecture.md">vue/architecture</a> · <a href="https://www.assistant-ui.com/docs/vue/ai-sdk.md">vue/ai-sdk</a></li>
+      <li><a href="https://ai-sdk.dev/docs/migration-guides/migration-guide-7-0">AI SDK 7 迁移指南</a></li>
+    </ul>
+    <p><strong>调研所得、未二次核对：</strong></p>
+    <ul>
+      <li><a href="https://www.assistant-ui.com/docs/vue/external-store.md">assistant-ui：vue/external-store</a> · <a href="https://www.assistant-ui.com/docs/vue/runtimes.md">vue/runtimes</a> · <a href="https://www.assistant-ui.com/docs/api-reference/external-store/runtime.md">external-store/runtime</a> · <a href="https://www.assistant-ui.com/docs/react-native/migration.md">react-native/migration</a> · <a href="https://www.assistant-ui.com/docs/ink/migration.md">ink/migration</a> · <a href="https://registry.npmjs.org/@assistant-ui/core/latest">npm：@assistant-ui/core</a></li>
+      <li><a href="https://ai-sdk.dev/docs/ai-sdk-ui/stream-protocol">AI SDK：UI Message Stream Protocol</a> · <a href="https://ai-sdk.dev/docs/migration-guides/migration-guide-6-0">v6 迁移指南</a> · <a href="https://ai-sdk.dev/docs/reference/ai-sdk-ui/use-chat">useChat 参考</a></li>
+      <li><a href="https://doc.dcloud.net.cn/uni-app-x/app-vapor.html">uni-app x：蒸汽模式</a> · <a href="https://doc.dcloud.net.cn/uni-app-x/vue/component.html">组件规范</a> · <a href="https://doc.dcloud.net.cn/uni-app-x/uts/uts_diff_ts.html">UTS 与 TS 的差异</a></li>
+      <li><a href="https://ext.dcloud.net.cn/plugin?id=31015">wot-ui-x</a> · <a href="https://ext.dcloud.net.cn/plugin?id=30998">Nova UI</a> · <a href="https://ext.dcloud.net.cn/plugin?id=23902">uni-ai x</a></li>
+    </ul>
+  </div>
+</section>
+
+<section id="topic-axes" class="col section">
+  <h2>Topic Axes</h2>
+  <ol>
+    <li><strong>X1 接缝</strong>——协议包与组件库的组合契约：依赖方向、依赖什么、状态与动作如何流转。</li>
+    <li><strong>X2 移植面</strong>——assistant-ui 哪些层搬到蒸汽模式、怎么搬。</li>
+    <li><strong>X3 部件渲染</strong>——UIMessage parts 如何变成视图。</li>
+    <li><strong>X4 演进治理</strong>——协议包如何随时间变化而不偏离 UIMessage。</li>
+    <li><strong>X5 验证与交付</strong>——没有本地 HBuilderX 时如何验证、如何分发。</li>
+  </ol>
+</section>
+
+<section id="ranked-ideas" class="wide section">
+  <h2>Ranked Ideas</h2>
+  <p class="eyebrow">候选方案 · 按优先级排序</p>
+  <ol class="jump">
+    <li><a href="#idea-1">1 单缝契约</a></li>
+    <li><a href="#idea-2">2 headless-first 移植</a></li>
+    <li><a href="#idea-3">3 协议锚定的演进治理</a></li>
+    <li><a href="#idea-4">4 可执行接缝契约</a></li>
+    <li><a href="#idea-5">5 分阶段移植</a></li>
+    <li><a href="#idea-6">6 part 渲染注册表</a></li>
+    <li><a href="#idea-7">7 流式文本管线契约</a></li>
+  </ol>
+
+  <figure class="diagram">
+    <div class="svg-scroll">
+      <svg viewBox="0 0 760 430" role="img" aria-labelledby="ov-t ov-d" xmlns="http://www.w3.org/2000/svg">
+        <title id="ov-t">七个方案的双轴总览</title>
+        <desc id="ov-d">横轴从现在怎么搭到以后怎么变，纵轴从协议包一侧到组件库一侧。位置是判断，不是度量。</desc>
+        <line class="ax" x1="70" y1="220" x2="704" y2="220"/>
+        <polygon class="ah" points="716,220 704,215 704,225"/>
+        <line class="ax" x1="380" y1="390" x2="380" y2="66"/>
+        <polygon class="ah" points="380,54 375,66 385,66"/>
+        <text class="lbl" x="70" y="242">现在怎么搭（组合与移植）</text>
+        <text class="lbl end" x="710" y="242">以后怎么变（演进与验证）</text>
+        <text class="lbl" x="392" y="40">协议包一侧（uts-ai-sdk-vue）</text>
+        <text class="lbl" x="392" y="408">组件库一侧（新包）</text>
+        <circle class="dot" cx="240" cy="150" r="6"/><text class="lbl" x="252" y="154">1 单缝契约</text>
+        <circle class="dot" cx="150" cy="310" r="6"/><text class="lbl" x="162" y="314">2 headless-first 移植</text>
+        <circle class="dot" cx="560" cy="150" r="6"/><text class="lbl" x="572" y="154">3 协议锚定的演进治理</text>
+        <circle class="dot" cx="330" cy="190" r="6"/><text class="lbl end" x="318" y="194">4 可执行接缝契约</text>
+        <circle class="dot" cx="290" cy="262" r="6"/><text class="lbl end" x="278" y="266">5 分阶段移植 + 决策门</text>
+        <circle class="dot" cx="500" cy="330" r="6"/><text class="lbl" x="512" y="334">6 part 渲染注册表</text>
+        <circle class="dot" cx="150" cy="365" r="6"/><text class="lbl" x="162" y="369">7 流式文本管线</text>
+      </svg>
+    </div>
+    <figcaption>示意。两个轴是这七个方案之间最大的两点差异：横轴看它回答的是「现在怎么搭」还是「以后怎么变」，纵轴看改动主要落在协议包一侧还是组件库一侧。位置是判断，不是度量。</figcaption>
+  </figure>
+
+  <article class="idea" id="idea-1">
+    <h3>1. 单缝契约：组件库只依赖协议包导出的窄接口</h3>
+    <div><span class="chip">Axis · X1 接缝</span><span class="chip neutral">Complexity · Low</span></div>
+    <dl class="fields">
+      <dt>Description · 说明</dt>
+      <dd>聊天组件库对 <code>uts-ai-sdk-vue</code> 的全部依赖收敛到一个窄接口，并且只从 <code>composables/index.ts</code> 桶入口拿：页面调用 <code>useChat()</code> 后把 controller 整体传入（UTS 不支持解构），组件只读状态、只发协议包认可的动作。接缝表面装三样东西：
+        <ol>
+          <li><strong>ChatController 形状</strong>：<code>messages / status / error</code> 只读 getter 加 <code>send / stop / regenerate / clear</code>。</li>
+          <li><strong>派生视图模型</strong>：由协议包导出一个 computed 投影（如 <code>messages / lastMessage / isRunning / errorText / isEmpty</code> 加动作转发），组件只绑投影。上游 <code>status</code> 枚举与 <code>UIMessage</code> 内部结构的变化被吸收在协议包内；它也是 chat2 / chat3 里重复手写的 <code>busy / errorText</code> 的上收位置。</li>
+          <li><strong>能力声明</strong>：包级常量（流协议版本、支持的 part 类型、断线续传是否可用、发送重试是否存在），组件按能力开关界面，而不是硬编码假设。</li>
+        </ol>
+        类型必须由协议包导出：UTS 是名义类型，组件包自己声明接口再依赖结构兼容并不可靠。组件库不移植 assistant-ui 的 runtime 层——<code>ChatController</code> 就是本项目的 ThreadRuntime。
+      </dd>
+      <dt>Basis · 依据</dt>
+      <dd>Quoted from <code>uts-vapor-lab/uni_modules/uts-ai-sdk-vue/composables/useChat.ts:34-42</code>（<code>ChatController</code> 定义，注释「messages/status/error 均为响应式 getter，模板可直接绑定」）；<code>uts-vapor-lab/pages/chat3/chat3.uvue:68-75</code>（<code>busy</code> / <code>errorText</code> 两个 computed 写在页面里）；<code>composables/uni-chat-transport.ts:173-178</code>（<code>reconnectToStream</code> 恒返回 <code>null</code>，注释「v0.1 不支持断线重连」）。<br>
+        Prior art：assistant-ui 的架构原则「组件永不直接调后端，只读 runtime 状态、发 action」（<a href="https://www.assistant-ui.com/docs/architecture.md">assistant-ui.com/docs/architecture.md</a>）。</dd>
+      <dt>Rationale · 为什么重要</dt>
+      <dd>五个互不通气的思考方向独立落到同一条接缝上，说明它是这组问题的自然收敛点。接缝一旦定窄，协议包之后的任何内部变化——换引擎、升 AI SDK、改传输——只要保持这个形状，组件库就不动。这正是「先定义好怎么组合」的最小充分答案，也是其余方案的地基。</dd>
+      <dt>Downsides · 代价与弱点</dt>
+      <dd>动作通道尚未定：组件直接调 controller 方法，还是只发语义事件由页面绑定。事件清单里的 <code>delete</code> / <code>addToolResult</code> 在 <code>ChatController</code> 上并不存在，v1 没有工具 UI 时是死事件。「组件零依赖、纯 props 进事件出」是另一极：在 UTS 下带类型的 props 照样要导入类型，真正的零依赖会退化成无类型 props。<code>.uvue</code> 用 <code>lang="uts"</code> 消费 npm TS 类型时的检查宽松度没有实测。</dd>
+    </dl>
+    <figure class="diagram">
+      <div class="svg-scroll">
+        <svg viewBox="0 0 740 292" role="img" aria-labelledby="i1-t i1-d" xmlns="http://www.w3.org/2000/svg">
+          <title id="i1-t">接缝的依赖方向</title>
+          <desc id="i1-d">页面调用 useChat 得到 controller，整体传给组件库；组件库只从协议包的 composables 桶入口导入；只有协议包导入 ai 与 @ai-sdk/vue；组件库直接导入 ai 被禁止。</desc>
+          <rect class="bx" x="260" y="18" width="220" height="52" rx="8"/>
+          <text class="tx" x="370" y="39">页面</text>
+          <text class="tx" x="370" y="59">chat2 / chat3 …</text>
+          <rect class="bx hl" x="40" y="120" width="220" height="52" rx="8"/>
+          <text class="tx" x="150" y="141">聊天组件库（新包）</text>
+          <text class="tx" x="150" y="161">uvue + easycom</text>
+          <rect class="bx hl" x="520" y="120" width="180" height="52" rx="8"/>
+          <text class="tx" x="610" y="141">uts-ai-sdk-vue</text>
+          <text class="tx" x="610" y="161">composables/ 桶入口</text>
+          <rect class="bx" x="540" y="230" width="140" height="36" rx="8"/>
+          <text class="tx" x="610" y="253">ai · @ai-sdk/vue</text>
+          <polyline class="cn" points="280,70 280,96 150,96 150,110"/>
+          <polygon class="ah" points="150,120 145,110 155,110"/>
+          <text class="lbl" x="292" y="100">controller 作为 prop 传入</text>
+          <polyline class="cn" points="480,44 610,44 610,110"/>
+          <polygon class="ah" points="610,120 605,110 615,110"/>
+          <text class="lbl" x="618" y="84">useChat()</text>
+          <line class="cn" x1="260" y1="146" x2="510" y2="146"/>
+          <polygon class="ah" points="520,146 510,141 510,151"/>
+          <text class="lbl" x="272" y="138">唯一允许的 import：</text>
+          <text class="lbl" x="272" y="167">类型 · ChatController · 能力常量</text>
+          <line class="cn" x1="610" y1="172" x2="610" y2="220"/>
+          <polygon class="ah" points="610,230 605,220 615,220"/>
+          <text class="lbl end" x="598" y="206">全仓库唯一 import 'ai' 的地方</text>
+          <polyline class="cn dash" points="150,172 150,248 538,248"/>
+          <text class="lbl" x="170" y="270">禁止：组件库直接 import ai / @ai-sdk/vue</text>
+        </svg>
+      </div>
+      <figcaption>示意，不是设计稿。实线箭头是接缝允许的依赖方向，虚线是被接缝禁止的路径。</figcaption>
+    </figure>
+  </article>
+
+  <article class="idea" id="idea-2">
+    <h3>2. headless-first 移植：只搬 UI 层，ChatController 即 runtime</h3>
+    <div><span class="chip">Axis · X2 移植面</span><span class="chip neutral">Complexity · High</span></div>
+    <dl class="fields">
+      <dt>Description · 说明</dt>
+      <dd>不引入 <code>@assistant-ui/vue</code>、<code>@assistant-ui/core</code>、<code>tap</code>、<code>store</code>。把上游无样式 primitives 的名字与职责搬成 easycom <code>.uvue</code> 组件（Thread / Message / Composer / part），上面铺一层薄的 scope 组合式函数（命名对齐上游的 <code>threads / thread / composer / message / part</code>），全部读 <code>ChatController</code>；styled 皮肤层后置。props、插槽、scope 语义按蒸汽模式惯例本地化。对齐目标是 <code>ChatController</code> + UIMessage，不是上游 0.0.x 的 API。
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>assistant-ui 的层</th><th>本项目的对应物</th><th>处理</th></tr></thead>
+            <tbody>
+              <tr><td>styled 组件（shadcn registry，Tailwind）</td><td>应用自己的 BEM 样式或类型化作用域插槽</td><td>后置，样式立场待定</td></tr>
+              <tr><td>无样式 primitives</td><td>easycom <code>.uvue</code> 组件 + scope 组合式函数</td><td>搬：名字沿用，语义本地化</td></tr>
+              <tr><td>runtime（core / tap / store）</td><td><code>ChatController</code></td><td>不搬</td></tr>
+              <tr><td>AI SDK 绑定</td><td><code>uts-ai-sdk-vue</code> 的 <code>useChat</code> + transport</td><td>不动</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </dd>
+      <dt>Basis · 依据</dt>
+      <dd>Quoted from <code>composables/useChat.ts:34-42</code>：<code>ChatController</code> 已经是一个现成的「状态 + 动作」表面。<br>
+        Prior art：npm <code>@assistant-ui/vue@0.0.9</code> 的 peer 是 <code>vue ^3.5.0</code> + <code>@types/react *</code>；官方 Vue 文档写明「The AI SDK runtime calls React hooks from <code>@ai-sdk/react</code> inside such a resource, and tap runs them without rendering anything」（<a href="https://www.assistant-ui.com/docs/vue/architecture.md">vue/architecture</a>、<a href="https://www.assistant-ui.com/docs/vue/ai-sdk.md">vue/ai-sdk</a>）；React Native 与 Ink 的官方迁移文档结论是「runtime core 共享，只有 UI 层重写」。</dd>
+      <dt>Rationale · 为什么重要</dt>
+      <dd>上游自己的跨平台先例证明只重写 UI 层是正路。在本项目里 runtime 的位置已经被 <code>ChatController</code> 占了，所以移植面比「搬一个组件库」小得多，同时避开「Vue 包把 React 泄漏进 peer 契约」和「core 在蒸汽引擎未实测」两个风险。</dd>
+      <dt>Downsides · 代价与弱点</dt>
+      <dd>与上游「共享 runtime core」的路线分叉，上游 runtime 的能力（分支、附件、编辑 / 删除）不会免费带来——不过其中大半本来就够不着，因为 <code>ChatController</code> 只有 <code>send / stop / regenerate / clear</code>。样式立场未定：零 CSS 全插槽、随包 BEM，还是 copy-in；已发布的 styled 蒸汽组件库说明随包发 CSS 可行，「蒸汽模式下发 CSS 别扭」并不成立。scope 注入若用 <code>provide / inject</code>，它在蒸汽模式下的支持没有实测。React Native / Ink 迁移文档原文未核对。</dd>
+    </dl>
+  </article>
+
+  <article class="idea" id="idea-3">
+    <h3>3. 协议锚定的演进治理</h3>
+    <div><span class="chip">Axis · X4 演进治理</span><span class="chip neutral">Complexity · Medium</span></div>
+    <dl class="fields">
+      <dt>Description · 说明</dt>
+      <dd>把「<code>uts-ai-sdk-vue</code> 是全仓库唯一感知 <code>ai</code> / <code>@ai-sdk/vue</code> 版本的包」写成规则，用四个机制落实：
+        <ol>
+          <li><strong>类型策略</strong>（待拍板的互斥分叉）。A：TS 侧以 <code>ai</code> 的类型为唯一真源，协议包导出一小撮返回基础类型的访问器（<code>isTextPart</code>、<code>partText</code>、<code>toolName</code>…），UTS 侧永不镜像协议类型。B：协议包导出一套 UTS 友好的带类型门面（带 <code>type</code> 字段的 class）。两者不可兼得，裁决证据是 UTS 与 npm 类型互操作的真实数据。</li>
+          <li><strong>单点引擎缝</strong>：把 <code>new Chat({...} as any)</code> 收成包内私有工厂，<code>ChatController</code> 表面保持稳定、引擎可换。</li>
+          <li><strong>类型漂移哨兵</strong>：一个 Node 测试，枚举 <code>ai</code> 包实际的 part 与 chunk 判别符，与入库的 manifest 比对，不一致即失败。UTS 侧本地编不了，manifest 就是它的代理证据。</li>
+          <li><strong>上游借名、协议锚定</strong>：组件库沿用 assistant-ui 的原语命名以获得心智迁移，但只绑定 <code>ChatController</code> + UIMessage。</li>
+        </ol>
+        两个具体的后续修改能说明这套治理的价值：流版本头握手（把响应头透传到 JS 层，非 <code>v1</code> 显式报错）和 <code>reconnectToStream</code> 续传。两者都继续服从 UIMessage 协议，但都要原生桥契约的加法式改动，只能 HBuilderX 实编验证。
+      </dd>
+      <dt>Basis · 依据</dt>
+      <dd>Quoted from <code>composables/useChat.ts:13</code>（<code>import type { UIMessage } from 'ai'</code>）与 <code>:53-61</code>（<code>new Chat({...} as any)</code>，全包唯一的 Chat 构造点）；<code>composables/uni-chat-transport.ts:16</code>。<br>
+        Prior art：AI SDK 7 迁移指南——「The <code>Chat</code> class exported from <code>@ai-sdk/vue</code> is deprecated in AI SDK 7 in favor of the new <code>useChat</code> composable」「continues to work as a deprecated export, so you can migrate incrementally」（<a href="https://ai-sdk.dev/docs/migration-guides/migration-guide-7-0">migration-guide-7-0</a>）；npm <code>ai</code> 7.1.16、<code>@ai-sdk/vue</code> 4.0.206。</dd>
+      <dt>Rationale · 为什么重要</dt>
+      <dd>本工程锁在 <code>ai</code> 5.x，落后上游两个大版本，而整个包的状态机正骑在一个 v7 已弃用的导出上。「后续修改必守 UIMessage」今天只靠自觉；这条把它变成几处可检查的机械约束：版本变化只进协议包，漂移有哨兵，引擎可换而表面不动。</dd>
+      <dt>Downsides · 代价与弱点</dt>
+      <dd>类型策略必须二选一，现在没有数据裁决。「只增不改的 ABI」式承诺被否掉了——对一个 v0.x、首个消费者是自家组件库的两包仓库属于过度承诺。<code>ai</code> 导出的 zod schema 是否覆盖全部 part 变体需要实测。v6 迁移指南里的 helper 改名未核对。</dd>
+    </dl>
+    <figure class="diagram">
+      <div class="svg-scroll">
+        <svg viewBox="0 0 740 190" role="img" aria-labelledby="i3-t i3-d" xmlns="http://www.w3.org/2000/svg">
+          <title id="i3-t">版本变化只进协议包</title>
+          <desc id="i3-d">AI SDK 与 assistant-ui 两个上游的变化都只进入 uts-ai-sdk-vue；协议包用访问器或类型门面、单点引擎缝和类型漂移哨兵吸收它们，然后只经桶入口流向组件库，组件库接口不变。</desc>
+          <rect class="bx" x="20" y="30" width="190" height="44" rx="8"/>
+          <text class="tx" x="115" y="49">ai · @ai-sdk/vue</text>
+          <text class="tx" x="115" y="66">版本变化（v5 → v7）</text>
+          <rect class="bx" x="20" y="120" width="190" height="44" rx="8"/>
+          <text class="tx" x="115" y="139">assistant-ui 上游</text>
+          <text class="tx" x="115" y="156">原语与 API 变化</text>
+          <rect class="bx hl" x="270" y="30" width="260" height="134" rx="8"/>
+          <text class="tx" x="400" y="54">uts-ai-sdk-vue</text>
+          <text class="tx" x="400" y="82">访问器 helpers 或类型门面</text>
+          <text class="tx" x="400" y="106">createChatEngine() 单点引擎缝</text>
+          <text class="tx" x="400" y="130">类型漂移哨兵（Node 测试）</text>
+          <text class="tx soft" x="400" y="152">全仓库唯一感知版本的包</text>
+          <rect class="bx" x="590" y="74" width="130" height="44" rx="8"/>
+          <text class="tx" x="655" y="93">聊天组件库</text>
+          <text class="tx" x="655" y="110">接口不变，零改动</text>
+          <polyline class="cn" points="210,52 245,52 245,97 268,97"/>
+          <polyline class="cn" points="210,142 245,142 245,97"/>
+          <polygon class="ah" points="270,97 260,92 260,102"/>
+          <line class="cn" x1="530" y1="97" x2="580" y2="97"/>
+          <polygon class="ah" points="590,97 580,92 580,102"/>
+        </svg>
+      </div>
+      <figcaption>示意。两个上游的版本变化都停在协议包里，经四个机制吸收后，只以稳定的接口流向组件库。</figcaption>
+    </figure>
+  </article>
+
+  <article class="idea" id="idea-4">
+    <h3>4. 可执行接缝契约：语料穿缝 + Node 先行 + import 白名单</h3>
+    <div><span class="chip">Axis · X5 验证与交付</span><span class="chip neutral">Complexity · Medium</span></div>
+    <dl class="fields">
+      <dt>Description · 说明</dt>
+      <dd>接缝不写成文档，写成三件可执行物：
+        <ol>
+          <li><strong>接口</strong>：即第 1 条的窄接口。</li>
+          <li><strong>import 白名单检查</strong>：组件库源码里 <code>from 'ai'</code>、<code>from '@ai-sdk/vue'</code> 与插件根的出现次数为 0。</li>
+          <li><strong>黄金语料穿缝</strong>：一组版本化的 UIMessage chunk 序列——多 delta 文本含 UTF-8 多字节跨 SSE 帧、工具调用闭环、多步工具流、reasoning、file / data、未知 part、畸形帧、中途 stop——经 <code>MockChatBridge</code> → <code>ChatController</code> → 组件视图模型快照，在 Node 里跑（tsx + 桥 stub）。</li>
+        </ol>
+        运行阶梯倒转：逻辑层先在 Node 全量回归，再到 H5 页内 harness，最后才是 HBuilderX 实编加真机冒烟。交付顺序也可以翻转——先写语料，再写第一个组件。组件库因此要遵守「逻辑 TS / 模板 uvue」分层。
+      </dd>
+      <dt>Basis · 依据</dt>
+      <dd>Quoted from <code>tests/mock-bridge.ts:50-61</code>（现有步骤只有 start / start-step / text-start / text-delta / text-end / finish-step / finish / done，没有 tool / file / data 帧）；<code>pages/tests/plugin-tests.uvue:24-27</code>（测试入口直接 import 包内 <code>tests/</code>）；<code>composables/useChat.ts:28-29</code>（<code>bridge?: UniTransportBridge | null</code>，桥本来就是为测试可替换设计的）。</dd>
+      <dt>Rationale · 为什么重要</dt>
+      <dd>本机没有 HBuilderX，「迁移对了没有」只能压到两层可运行面——Node 逻辑层与 H5 页面层——上去判。MockChatBridge 与原生桥同契约，合约测试已经在页面内跑通；把散点测试升级成一份语料之后，协议包与组件库可以考同一张卷，接缝两边的任何改动都有机械判据。</dd>
+      <dt>Downsides · 代价与弱点</dt>
+      <dd>Node 层够不到 UTS 侧代码（<code>utssdk/web</code>、<code>utssdk/app-android</code>）：已知的 <code>decoder.decode</code> 未带 <code>{ stream: true }</code> 隐患只能靠实编确认，语料只能覆盖协议层的多字节帧切分。Android 模拟器跑 zod + ai 会 ANR，最后一级必须是真机。CI 环境是否存在是假设。</dd>
+    </dl>
+    <figure class="diagram">
+      <div class="svg-scroll">
+        <svg viewBox="0 0 740 290" role="img" aria-labelledby="i4-t i4-d" xmlns="http://www.w3.org/2000/svg">
+          <title id="i4-t">语料穿缝与运行阶梯</title>
+          <desc id="i4-d">黄金语料经 MockChatBridge、ChatController 到组件视图模型快照；同一份语料在 Node、H5 页内、真机原生桥三级回放；另有 import 白名单静态检查。</desc>
+          <rect class="bx" x="20" y="40" width="160" height="48" rx="8"/>
+          <text class="tx" x="100" y="60">黄金语料</text>
+          <text class="tx" x="100" y="77">UIMessage chunk 序列</text>
+          <rect class="bx" x="210" y="40" width="160" height="48" rx="8"/>
+          <text class="tx" x="290" y="60">MockChatBridge</text>
+          <text class="tx" x="290" y="77">与原生桥同契约</text>
+          <rect class="bx" x="400" y="40" width="140" height="48" rx="8"/>
+          <text class="tx" x="470" y="60">ChatController</text>
+          <text class="tx" x="470" y="77">useChat</text>
+          <rect class="bx hl" x="570" y="40" width="150" height="48" rx="8"/>
+          <text class="tx" x="645" y="60">视图模型快照</text>
+          <text class="tx" x="645" y="77">组件侧只读投影</text>
+          <line class="cn" x1="180" y1="64" x2="200" y2="64"/><polygon class="ah" points="210,64 200,59 200,69"/>
+          <line class="cn" x1="370" y1="64" x2="390" y2="64"/><polygon class="ah" points="400,64 390,59 390,69"/>
+          <line class="cn" x1="540" y1="64" x2="560" y2="64"/><polygon class="ah" points="570,64 560,59 560,69"/>
+          <text class="lbl" x="20" y="176">同一份语料</text>
+          <text class="lbl" x="20" y="193">三级回放</text>
+          <rect class="bx" x="110" y="160" width="180" height="40" rx="8"/>
+          <text class="tx" x="200" y="185">Node · tsx + 桥 stub</text>
+          <rect class="bx" x="320" y="160" width="180" height="40" rx="8"/>
+          <text class="tx" x="410" y="185">H5 · 页内 harness</text>
+          <rect class="bx" x="530" y="160" width="180" height="40" rx="8"/>
+          <text class="tx" x="620" y="185">真机 · 原生桥</text>
+          <line class="cn" x1="290" y1="180" x2="310" y2="180"/><polygon class="ah" points="320,180 310,175 310,185"/>
+          <line class="cn" x1="500" y1="180" x2="520" y2="180"/><polygon class="ah" points="530,180 520,175 520,185"/>
+          <text class="lbl" x="20" y="250">静态检查</text>
+          <rect class="bx" x="110" y="225" width="180" height="40" rx="8"/>
+          <text class="tx" x="200" y="250">import 白名单</text>
+          <text class="lbl" x="320" y="250">组件库源码里 from 'ai' / '@ai-sdk/vue' 出现次数 = 0</text>
+        </svg>
+      </div>
+      <figcaption>示意。上排是语料穿过接缝的路径，下排是同一份语料的三级回放与并行的静态检查。</figcaption>
+    </figure>
+  </article>
+
+  <article class="idea" id="idea-5">
+    <h3>5. 分阶段移植：两组件骨架先行，审计 + 尖兵作决策门</h3>
+    <div><span class="chip">Axis · X2 移植面</span><span class="chip neutral">Complexity · Medium</span></div>
+    <dl class="fields">
+      <dt>Description · 说明</dt>
+      <dd>用一条带决策门的顺序代替一次性押注：
+        <ol>
+          <li><strong>两组件骨架</strong>：只做 <code>AiThread</code> 与 <code>AiComposer</code> 两个 easycom 组件，接在第 1 条的接缝上，把 chat3 的 43 行模板缩成 3 行。</li>
+          <li><strong>并行取证</strong>：限界审计（把上游每个原语对蒸汽约束分到「适配 / 加垫片适配 / 排除」三桶）加可运行性尖兵（用 <code>ExternalStoreAdapter</code> 以 <code>ChatController</code> 供数，试跑 <code>@assistant-ui/core</code> + <code>tap</code>）。</li>
+          <li><strong>决策门</strong>：复用上游 core，还是 <code>ChatController</code> 即 runtime（第 2 条）。</li>
+          <li><strong>headless primitives</strong>：按门后的结论展开。</li>
+        </ol>
+      </dd>
+      <dt>Basis · 依据</dt>
+      <dd>Quoted from <code>pages/chat3/chat3.uvue:1-43</code>：一个完整聊天 UI 在蒸汽模式下只需要 43 行模板，两组件骨架就是它的参数化。<br>
+        Argument：没有人测过 <code>@assistant-ui/core</code> / <code>tap</code> 能否在蒸汽 JS 引擎里跑。靠论证决定「复用还是自建」都是在下不可逆的注，用数据决定更便宜。</dd>
+      <dt>Rationale · 为什么重要</dt>
+      <dd>对「可行性」最诚实的回答是一个实物加一次实验，而不是一份论证。骨架让接缝立刻接受真实检验；尖兵回答第 2 条里唯一没有证据的分叉。</dd>
+      <dt>Downsides · 代价与弱点</dt>
+      <dd>尖兵的决定性环境是蒸汽 Android 逻辑层，需要 HBuilderX 实编，本机做不了；Node / H5 只能给初步信号。<code>@assistant-ui/tap@0.9.29</code> 确有 <code>./standalone-shim</code> 导出，但 Vue 文档里没有「把 react alias 到它」的官方建议，shim 路线按未证实处理。审计是常规尽调，不构成独立决策。</dd>
+    </dl>
+    <figure class="diagram">
+      <div class="svg-scroll">
+        <svg viewBox="0 0 750 190" role="img" aria-labelledby="i5-t i5-d" xmlns="http://www.w3.org/2000/svg">
+          <title id="i5-t">带决策门的移植顺序</title>
+          <desc id="i5-d">两组件骨架，然后限界审计与可运行性尖兵并行取证，到决策门：复用上游 core 可行就走 runtime 层跟随上游，不可行就走 ChatController 即 runtime。</desc>
+          <text class="lbl mid" x="400" y="20">复用上游 core，还是 ChatController 即 runtime？</text>
+          <rect class="bx" x="20" y="50" width="150" height="48" rx="8"/>
+          <text class="tx" x="95" y="70">两组件骨架</text>
+          <text class="tx" x="95" y="87">Thread · Composer</text>
+          <rect class="bx" x="210" y="50" width="150" height="48" rx="8"/>
+          <text class="tx" x="285" y="70">审计 + 尖兵</text>
+          <text class="tx" x="285" y="87">限界矩阵 · 可运行性</text>
+          <line class="cn" x1="170" y1="74" x2="200" y2="74"/><polygon class="ah" points="210,74 200,69 200,79"/>
+          <line class="cn" x1="360" y1="74" x2="380" y2="74"/><polygon class="ah" points="390,74 380,69 380,79"/>
+          <polygon class="bx hl" points="390,74 460,30 530,74 460,118"/>
+          <text class="tx" x="460" y="79">决策门</text>
+          <polyline class="cn" points="530,74 552,74 552,38 560,38"/><polygon class="ah" points="570,38 560,33 560,43"/>
+          <polyline class="cn" points="552,74 552,136 560,136"/><polygon class="ah" points="570,136 560,131 560,141"/>
+          <text class="lbl end" x="544" y="62">可行</text>
+          <text class="lbl end" x="544" y="110">不可行</text>
+          <rect class="bx" x="570" y="14" width="170" height="48" rx="8"/>
+          <text class="tx" x="655" y="34">复用上游 core</text>
+          <text class="tx" x="655" y="52">runtime 层跟随上游</text>
+          <rect class="bx" x="570" y="112" width="170" height="48" rx="8"/>
+          <text class="tx" x="655" y="132">ChatController</text>
+          <text class="tx" x="655" y="150">即 runtime（不搬 core）</text>
+        </svg>
+      </div>
+      <figcaption>示意。顺序本身可以调整；要紧的是在押注「复用 core」之前先过一次决策门。</figcaption>
+    </figure>
+  </article>
+
+  <article class="idea" id="idea-6">
+    <h3>6. part 渲染注册表 + 未知类型显式兜底</h3>
+    <div><span class="chip">Axis · X3 部件渲染</span><span class="chip neutral">Complexity · Medium</span></div>
+    <dl class="fields">
+      <dt>Description · 说明</dt>
+      <dd>消息组件内建一张 <code>part.type → 渲染组件</code> 的注册表：默认只带 <code>text</code> 与 <code>reasoning</code>；<code>tool</code>（按工具状态分支）、<code>file</code>、<code>source</code>、<code>data</code> 按需增补；应用用具名作用域插槽或映射注册、覆盖（对应上游的 <code>dataRenderers</code> / <code>tools</code> scope）。查不到的类型渲染一个显式兜底——类型名加 JSON 摘要——而不是像现在这样静默消失。在蒸汽模式的动态组件能力被验证之前，用静态 <code>v-if</code> 链加 <code>tool-</code> 前缀匹配实现。</dd>
+      <dt>Basis · 依据</dt>
+      <dd>Quoted from <code>pages/chat3/chat3.uvue:10-13</code>：模板只有 <code>part.type == 'text'</code> 与 <code>'reasoning'</code> 两个分支，没有 else。<br>
+        Prior art：AI SDK 7 迁移指南——<code>image</code> part 弃用、归并为 <code>file</code>，新增 <code>reasoning-file</code>，并要求穷举 part 处理随之更新（<a href="https://ai-sdk.dev/docs/migration-guides/migration-guide-7-0">migration-guide-7-0</a>）。</dd>
+      <dt>Rationale · 为什么重要</dt>
+      <dd>UIMessage 是一个还在扩张的开放联合。注册表把「上游加一种 part」从「改组件」降为「加一条映射」，兜底保证协议包先升级时界面不坏。它也是应用定制工具 UI 的唯一低成本入口——现状完全没有工具渲染。</dd>
+      <dt>Downsides · 代价与弱点</dt>
+      <dd>注册表形态未定：插槽枚举还是组件名映射。谁提供默认气泡，要与第 2 条的样式立场调和。蒸汽模式下 <code>&lt;component :is&gt;</code> 的支持没有实测。UTS 与 TS 差异文档原文未核对。</dd>
+    </dl>
+  </article>
+
+  <article class="idea" id="idea-7">
+    <h3>7. 流式文本管线契约：增量委派 + 帧预算节流</h3>
+    <div><span class="chip">Axis · X3 部件渲染</span><span class="chip neutral">Complexity · High</span></div>
+    <dl class="fields">
+      <dt>Description · 说明</dt>
+      <dd>默认 text 渲染器不自己解析 Markdown：Android / 鸿蒙上把 text-delta 逐块喂进 <code>uni-ai-md</code> 的原生流式会话（<code>createSession</code> / <code>feedChunk</code> / <code>finishSession</code>），Web 降级为纯文本或 <code>uni-cmark</code>。管线契约同时写进渲染器接口：delta 风暴合并到每帧最多一次渲染；每个 delta 只重解析增长的尾段，step 结束时全量重解析一次；part 用稳定 id 而不是索引作 key；高频路径只触碰叶子 text 节点。</dd>
+      <dt>Basis · 依据</dt>
+      <dd>Quoted from <code>uni_modules/uni-ai-md/README.md:3-6</code>：「流式 Markdown 解析 UTS 插件……按 Markdown 块边界增量输出 HTML、结构化 DATA 和 AST 三种通道的块级事件，适合 AI 聊天等边接收边渲染的场景」。<br>
+        Argument：text-delta 每秒到几十次，全文 Markdown 重解析加递归组件树重建的开销与全文长度成正比；流式文本的前缀稳定、只有尾部增长，天然适合增量解析。</dd>
+      <dt>Rationale · 为什么重要</dt>
+      <dd>流式文本是这套组件库唯一的高频路径，也是终端用户最先感知的地方；key 策略与节点层级一旦随 v1 接口定死就很难再改。仓库里已有原生流式 Markdown 管道，绕开它是浪费。</dd>
+      <dt>Downsides · 代价与弱点</dt>
+      <dd>性能判断没有基准测试——「会超出 8.3ms 帧预算」是风险，不是测量。<code>uni-ai-md</code> 只提供 Android arm64-v8a，需要 arm64 设备和自定义基座；它输出块级 ops / HTML / DATA / AST，把这些落到 uvue 视图是组件库自己的事。<code>decoder.decode</code> 隐患在 <code>utssdk/web</code> 的 UTS 代码里，Node 语料测试够不到。</dd>
+    </dl>
+  </article>
+</section>
+
+<section id="rejection-summary" class="wide section">
+  <h2>Rejection Summary</h2>
+  <p class="eyebrow">否决与并入 · 31 个候选中 24 个未单列</p>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>#</th><th>Idea</th><th>Reason Rejected</th></tr></thead>
+      <tbody>
+        <tr><td class="num">1</td><td>语义事件动作通道（组件只 emit append / regenerate / cancel …）</td><td>否决。事件清单里的 <code>delete</code> / <code>addToolResult</code> 在 <code>ChatController</code> 上不存在（只有 send / stop / regenerate / clear），页面只能绕过接缝直调才能实现。动作通道是第 1 条内部的待决项。</td></tr>
+        <tr><td class="num">2</td><td>零依赖纯展示（组件零 import 协议包，props 进、事件出）</td><td>否决。UTS 名义类型下带类型的 props 必须导入类型，「零 import」会退化成无类型 props。它是第 1 条的另一极，已记入其代价与弱点。</td></tr>
+        <tr><td class="num">3</td><td>派生 ThreadViewModel（协议包导出 computed 投影）</td><td>并入第 1 条：接缝表面装什么。</td></tr>
+        <tr><td class="num">4</td><td>protocolCapabilities（版本与能力做成包级常量）</td><td>并入第 1 条：接缝附带能力声明；独立价值低。</td></tr>
+        <tr><td class="num">5</td><td>UTS 友好类型门面（协议包导出带 <code>type</code> 字段的 class）</td><td>并入第 3 条：作为「零镜像访问器」的互斥选项，构成显式决策门。</td></tr>
+        <tr><td class="num">6</td><td>复用性尖兵（<code>@assistant-ui/core</code> + tap 可运行性验证）</td><td>并入第 5 条：决策门。Node / H5 只能给初步信号；shim 路线未经证实。</td></tr>
+        <tr><td class="num">7</td><td>移植前限界审计（fits / fits-with-shim / excluded 三桶）</td><td>并入第 5 条：第 2 步。属常规尽调，不构成独立决策。</td></tr>
+        <tr><td class="num">8</td><td>20% 切割 + 不搬清单</td><td>否决。被第 2、5 条覆盖；清单大半由 <code>ChatController</code> 的表面强制（没有 edit / delete / 分支动作），不是自由取舍。</td></tr>
+        <tr><td class="num">9</td><td>scope 键名与 <code>provide / inject</code> 现在就定死</td><td>否决。是第 2 条的子集；且依赖「蒸汽模式支持 provide / inject」这一未实测假设，不成立就塌回 props 钻透。</td></tr>
+        <tr><td class="num">10</td><td>两组件周末版 v1</td><td>并入第 5 条：第 1 步的两组件骨架。</td></tr>
+        <tr><td class="num">11</td><td>库零 CSS：视觉单元全部为类型化作用域插槽</td><td>否决。它的前提——蒸汽模式下库发 CSS 别扭——与已发布的 styled 蒸汽组件库（wot-ui-x、Nova UI、uViewUltraX）相抵；样式立场作为第 2 条的待决项保留。</td></tr>
+        <tr><td class="num">12</td><td>Markdown 委派 uni-ai-md</td><td>并入第 7 条。</td></tr>
+        <tr><td class="num">13</td><td>流式渲染契约：P 帧 / I 帧 + 帧预算节流</td><td>并入第 7 条。「必超限」改写为未经实测的风险。</td></tr>
+        <tr><td class="num">14</td><td>性能即 API 约束（list-view 虚拟化、稳定 part key）</td><td>并入第 7 条。除稳定 part id 外属文档级标准做法。</td></tr>
+        <tr><td class="num">15</td><td>类型治理：TS 唯一真源 + 访问器 helpers，UTS 零镜像</td><td>并入第 3 条。</td></tr>
+        <tr><td class="num">16</td><td>ChatController 表面冻结 + 单点引擎缝 <code>createChatEngine()</code></td><td>并入第 3 条。</td></tr>
+        <tr><td class="num">17</td><td>内核 ABI 式承诺：导出面只增不改</td><td>否决。对一个 v0.x、首个消费者是自家组件库的两包仓库属于过度承诺；单点引擎缝已覆盖其有用部分。</td></tr>
+        <tr><td class="num">18</td><td>类型漂移哨兵（枚举 ai 的 part / chunk 判别符比对 manifest）</td><td>并入第 3 条：作为治理工具件。</td></tr>
+        <tr><td class="num">19</td><td>UIMessage 一致性语料库（黄金转录）</td><td>并入第 4 条。</td></tr>
+        <tr><td class="num">20</td><td>流版本头握手（桥事件透传 responseHeaders，非 v1 显式报错）</td><td>并入第 3 条：作为演进示例。需要原生桥契约的加法式改动，只能 HBuilderX 实编验证，不单列。</td></tr>
+        <tr><td class="num">21</td><td>补全 <code>reconnectToStream</code> + reconnecting 状态</td><td>并入第 3 条：作为演进示例。同样需要原生桥的加法式改动。</td></tr>
+        <tr><td class="num">22</td><td>验证分层倒转（Node stub 先行，页内与真机殿后）</td><td>并入第 4 条。</td></tr>
+        <tr><td class="num">23</td><td>交付形态：easycom 组件包 + 冒烟页 + 真机清单</td><td>否决。easycom 的 uni_modules 形态是文档背书的标准路线；其 mock 桥冒烟页与真机清单已被第 4 条覆盖，没有可争议的取舍。</td></tr>
+        <tr><td class="num">24</td><td>三级偏航防护（包级能力常量 → 流级版本握手 → 部件级未知兜底）</td><td>否决。被拆分吸收：能力常量进第 1 条，部件级兜底即第 6 条，流级握手进第 3 条。</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>五个主题轴都有幸存方案（X1 ×1、X2 ×2、X3 ×2、X4 ×1、X5 ×1），没有覆盖缺口。</p>
+</section>
+
+</main>
+
+<footer class="composition-signal">Composed <time datetime="2026-12-21T04:48Z">2026-12-21T04:48Z</time> by ce-ideate from the user's request「考虑将 assistant-ui 的 vue 版本迁移到 uniapp 的蒸汽模式……你调研一下可行性」</footer>
+
+</body>
+</html>

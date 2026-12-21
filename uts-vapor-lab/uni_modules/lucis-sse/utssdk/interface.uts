@@ -1,0 +1,739 @@
+/**
+ * 兼容类型：动态 JSON 对象。
+ * App 端（Android/iOS/Harmony）为 UTS 内置 UTSJSONObject；
+ * Web / 微信小程序编译为纯 TS，UTSJSONObject 不可用，退化为普通 JS 对象类型。
+ */
+// #ifdef WEB || MP-WEIXIN
+export type LucisJsonObject = Record<string, any>
+// #endif
+// #ifndef WEB || MP-WEIXIN
+export type LucisJsonObject = UTSJSONObject
+// #endif
+
+/**
+ * 流协议。
+ */
+export type StreamProtocol = 'sse' | 'line' | 'jsonl' | 'raw'
+
+/**
+ * HTTP 请求方法。
+ */
+export type StreamMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
+
+/**
+ * 连接状态。
+ */
+export type StreamConnectionState = 'idle' | 'connecting' | 'open' | 'reconnect-wait' | 'closed'
+
+/**
+ * 连接结束原因。
+ */
+export type StreamCompleteReason =
+  | 'remote-end'
+  | 'terminal-message'
+  | 'abort'
+  | 'error'
+  | 'timeout'
+  | 'reconnect-exhausted'
+  | 'retry-budget-exhausted'
+
+/**
+ * 插件错误码。
+ */
+export type StreamErrorCode =
+  | 9098001
+  | 9098002
+  | 9098003
+  | 9098004
+  | 9098005
+  | 9098006
+  | 9098007
+  | 9098008
+  | 9098009
+  | 9098010
+  | 9098011
+  | 9098012
+  | 9098013
+  | 9098014
+  | 9098015
+
+/**
+ * 强类型请求头。优先使用该形式，避免不同 UTS 平台对动态对象推断不一致。
+ */
+export type StreamHeader = {
+  /**
+   * 请求头名称。
+   */
+  name: string
+  /**
+   * 请求头值。
+   */
+  value: string
+}
+
+/**
+ * 远端正常结束后的重连策略。
+ *
+ * - `always`：只要还有次数就重连。
+ * - `before-first-message`：本次尝试尚未收到业务消息时才重连。
+ * - `never`：远端正常结束后不重连。
+ */
+export type StreamRemoteEndPolicy = 'always' | 'before-first-message' | 'never'
+
+/**
+ * 生产级重试策略。整体可选；不传时保持既有重连行为。
+ */
+export type StreamRetryPolicyOptions = {
+  /**
+   * 是否采用 HTTP Retry-After 响应头，默认 false。
+   */
+  respectRetryAfter?: boolean
+  /**
+   * Retry-After 允许贡献的最大等待时间，默认 60000ms。
+   */
+  maxRetryAfterMs?: number
+  /**
+   * 单个重试周期的累计时间预算，0 表示不限制，默认 0。
+   */
+  maxElapsedMs?: number
+  /**
+   * 额外允许重试的 HTTP 状态码，单项必须是 100 到 599 的整数。
+   *
+   * 使用动态数组承接 uni-app 的 JSONArray，避免 Android 桥接层反射
+   * `kotlin.Number`；插件内部仍会逐项收敛并严格校验为 number。
+   */
+  // #ifdef APP-ANDROID
+  retryableStatusCodes?: Array<any>
+  // #endif
+  // #ifndef APP-ANDROID
+  retryableStatusCodes?: Array<number>
+  // #endif
+  /**
+   * 明确禁止重试的 HTTP 状态码；与允许列表冲突时本列表优先。
+   */
+  // #ifdef APP-ANDROID
+  nonRetryableStatusCodes?: Array<any>
+  // #endif
+  // #ifndef APP-ANDROID
+  nonRetryableStatusCodes?: Array<number>
+  // #endif
+  /**
+   * 远端正常结束后的重连策略，默认 always。
+   */
+  remoteEnd?: StreamRemoteEndPolicy
+}
+
+/**
+ * 自动重连配置。
+ */
+export type StreamReconnectOptions = {
+  /**
+   * 是否启用自动重连。默认 false，避免 POST 请求被意外重复提交。
+   */
+  enabled?: boolean
+  /**
+   * 最大重连次数。默认 3。
+   */
+  maxAttempts?: number
+  /**
+   * 初始等待毫秒数。默认 1000。
+   */
+  initialDelayMs?: number
+  /**
+   * 最大等待毫秒数。默认 30000。
+   */
+  maxDelayMs?: number
+  /**
+   * 指数退避倍数。默认 2。
+   */
+  multiplier?: number
+  /**
+   * 抖动比例，范围 0 到 1。默认 0.2。
+   */
+  jitterRatio?: number
+  /**
+   * 是否采用 SSE 服务端 retry 字段。默认 true。
+   */
+  useServerRetry?: boolean
+  /**
+   * 可选的生产级重试策略；省略时保持既有行为。
+   */
+  policy?: StreamRetryPolicyOptions
+}
+
+/**
+ * 应用前后台状态。
+ */
+export type StreamAppState = 'foreground' | 'background'
+
+/**
+ * 主动恢复来源。
+ */
+export type StreamRecoverySource = 'manual' | 'network-restored' | 'app-foreground'
+
+/**
+ * 网络与前后台恢复策略。所有能力默认关闭。
+ */
+export type StreamRecoveryOptions = {
+  /**
+   * 网络从离线恢复后是否重建连接，默认 false。
+   */
+  reconnectOnNetworkRestored?: boolean
+  /**
+   * App 从后台回到前台后是否重建连接，默认 false。
+   */
+  reconnectOnForeground?: boolean
+  /**
+   * 触发前台恢复所需的最短后台时长，默认 1000ms。
+   */
+  foregroundMinBackgroundMs?: number
+  /**
+   * 离线期间是否暂停普通重连计时，默认 true。
+   */
+  deferRetryWhileOffline?: boolean
+  /**
+   * App 后台期间是否暂停普通重连计时，默认 true。
+   */
+  deferRetryWhileBackground?: boolean
+}
+
+/**
+ * 高频回调批处理配置。
+ */
+export type StreamBatchOptions = {
+  /**
+   * 是否启用批处理，默认 false。
+   */
+  enabled?: boolean
+  /**
+   * 最长批处理等待时间，默认 16ms。
+   */
+  intervalMs?: number
+  /**
+   * 单批 chunk 与 message 的合计上限，默认 20。
+   */
+  maxItems?: number
+}
+
+/**
+ * 业务终止帧的命中来源。
+ */
+export type StreamTerminalSource = 'data' | 'event'
+
+/**
+ * 业务终止帧配置。默认关闭。
+ */
+export type StreamTerminalOptions = {
+  /**
+   * 是否启用业务终止帧识别，默认 false。
+   */
+  enabled?: boolean
+  /**
+   * 完整消息 data 的终止候选值，默认 ['[DONE]']。
+   */
+  dataEquals?: Array<string>
+  /**
+   * SSE event 的终止候选值，默认空数组。
+   */
+  eventEquals?: Array<string>
+  /**
+   * 匹配前是否裁剪 data 首尾空白，默认 true。
+   */
+  trimData?: boolean
+  /**
+   * 命中后是否仍把终止消息交给消息回调，默认 false。
+   */
+  deliverMessage?: boolean
+}
+
+/**
+ * 当前连接指标快照。
+ */
+export type StreamMetrics = {
+  connectionId: string
+  state: StreamConnectionState
+  createdAtMs: number
+  openedAtMs: number
+  firstByteAtMs: number
+  completedAtMs: number
+  connectDurationMs: number
+  firstByteDurationMs: number
+  durationMs: number
+  receivedBytes: number
+  chunkCount: number
+  messageCount: number
+  errorCount: number
+  reconnectCount: number
+  retryAfterCount: number
+  retryDelayMsTotal: number
+  retryBudgetExhaustedCount: number
+  terminalMatchCount: number
+  batchFlushCount: number
+  networkChangeCount: number
+  foregroundRecoveryCount: number
+}
+
+/**
+ * 网络或应用状态变化事件。
+ */
+export type StreamEnvironmentEvent = {
+  connectionId: string
+  kind: 'network' | 'app-state'
+  timestampMs: number
+  isConnected: boolean
+  networkType: string
+  appState: StreamAppState
+}
+
+/**
+ * 连接打开事件。
+ */
+export type StreamOpenEvent = {
+  /**
+   * 连接 ID。
+   */
+  connectionId: string
+  /**
+   * HTTP 状态码；平台无法提供时为 0。
+   */
+  statusCode: number
+  /**
+   * 响应头。
+   */
+  headers: Array<StreamHeader>
+  /**
+   * 当前平台。
+   */
+  platform: string
+  /**
+   * 本次是否属于重连。
+   */
+  reconnected: boolean
+}
+
+/**
+ * 原始文本分片事件。
+ */
+export type StreamChunkEvent = {
+  /**
+   * 连接 ID。
+   */
+  connectionId: string
+  /**
+   * 已完成 UTF-8 解码的文本分片。
+   */
+  text: string
+  /**
+   * 累计接收的字节数。
+   */
+  receivedBytes: number
+}
+
+/**
+ * 统一消息事件。
+ */
+export type StreamMessage = {
+  /**
+   * 连接 ID。
+   */
+  connectionId: string
+  /**
+   * 当前协议。
+   */
+  protocol: StreamProtocol
+  /**
+   * 文本数据。
+   */
+  data: string
+  /**
+   * SSE event 字段；非 SSE 协议为空字符串。
+   */
+  event: string
+  /**
+   * SSE id 字段或最近一次有效事件 ID。
+   */
+  id: string
+  /**
+   * JSONL 解析后的对象；其他协议或 JSON null 时为 null。
+   */
+  json: any | null
+  /**
+   * 当前连接收到的消息序号，从 1 开始。
+   */
+  sequence: number
+}
+
+/**
+ * 业务终止帧事件。
+ */
+export type StreamTerminalEvent = {
+  /**
+   * 连接 ID。
+   */
+  connectionId: string
+  /**
+   * 本次命中的字段来源。
+   */
+  source: StreamTerminalSource
+  /**
+   * 已完成解析的终止消息；诊断报告不会保存该对象。
+   */
+  message: StreamMessage
+}
+
+/**
+ * 服务端 retry 更新或客户端即将重连事件。
+ */
+export type StreamRetryEvent = {
+  /**
+   * 连接 ID。
+   */
+  connectionId: string
+  /**
+   * 即将执行的重连序号，从 1 开始；仅更新服务端 retry 时为 0。
+   */
+  attempt: number
+  /**
+   * 等待毫秒数。
+   */
+  delayMs: number
+  /**
+   * retry 值来源。
+   */
+  source: 'server' | 'client' | 'retry-after' | StreamRecoverySource
+  /**
+   * 触发本次重试判断的 HTTP 状态码；没有响应时为 0。
+   */
+  statusCode?: number
+  /**
+   * 当前重试周期已经过的毫秒数。
+   */
+  elapsedMs?: number
+  /**
+   * 安排本次重试后剩余的重连次数。
+   */
+  remainingAttempts?: number
+}
+
+/**
+ * 状态变化事件。
+ */
+export type StreamStateEvent = {
+  /**
+   * 连接 ID。
+   */
+  connectionId: string
+  /**
+   * 变化前状态。
+   */
+  previousState: StreamConnectionState
+  /**
+   * 变化后状态。
+   */
+  state: StreamConnectionState
+}
+
+/**
+ * 连接完成事件。
+ */
+export type StreamCompleteEvent = {
+  /**
+   * 连接 ID。
+   */
+  connectionId: string
+  /**
+   * 完成原因。
+   */
+  reason: StreamCompleteReason
+  /**
+   * 是否由业务主动取消。
+   */
+  manuallyAborted: boolean
+  /**
+   * 最终 HTTP 状态码。
+   */
+  statusCode: number
+  /**
+   * 累计重连次数。
+   */
+  reconnectCount: number
+  /**
+   * 最后一次 SSE 事件 ID。
+   */
+  lastEventId: string
+}
+
+/**
+ * 统一失败结构。
+ * 使用 type 别名而非 interface，规避 UTS 对象字面量不支持接口 / iOS 上
+ * implements IUniError 的协议符合问题；errCode/errMsg 仍遵循 uni 错误约定。
+ */
+export type StreamFail = {
+  /**
+   * lucis-sse 错误码。
+   */
+  errCode: StreamErrorCode
+  /**
+   * 错误信息。
+   */
+  errMsg: string
+  /**
+   * 发生错误的连接 ID；参数校验阶段可能为空字符串。
+   */
+  connectionId: string
+  /**
+   * 可序列化诊断信息，不包含请求头密钥或完整业务载荷。
+   */
+  details: LucisJsonObject | null
+  /**
+   * 底层原因（可选）。
+   */
+  cause?: Error | null
+  /**
+   * 错误堆栈（可选）。
+   */
+  stack?: string
+}
+
+/**
+ * 平台能力矩阵。
+ */
+export type StreamCapabilities = {
+  /**
+   * 当前平台是否支持真实流式请求。
+   */
+  supported: boolean
+  /**
+   * 当前平台。
+   */
+  platform: string
+  /**
+   * 支持的协议。
+   */
+  protocols: Array<StreamProtocol>
+  /**
+   * 支持的请求方法。
+   */
+  methods: Array<StreamMethod>
+  /**
+   * 是否支持自定义请求头。
+   */
+  customHeaders: boolean
+  /**
+   * 是否支持请求体。
+   */
+  requestBody: boolean
+  /**
+   * 是否支持自动重连和 Last-Event-ID。
+   */
+  reconnect: boolean
+  /**
+   * 是否提供响应状态码。
+   */
+  responseStatus: boolean
+  /**
+   * 是否需要包含原生代码的自定义基座。
+   */
+  requiresCustomBase: boolean
+  /**
+   * 当前能力说明。
+   */
+  notes: string
+}
+
+/**
+ * 建立流式连接参数。
+ */
+export type ConnectStreamOptions = {
+  /**
+   * 请求地址，必须是 http 或 https。
+   */
+  url: string
+  /**
+   * HTTP 方法，默认 GET。
+   */
+  method?: StreamMethod
+  /**
+   * 解析协议，默认 sse。
+   */
+  protocol?: StreamProtocol
+  /**
+   * 兼容 JS 普通对象的动态请求头。
+   */
+  headers?: LucisJsonObject
+  /**
+   * 推荐的强类型请求头；同名时覆盖 headers。
+   */
+  headerList?: Array<StreamHeader>
+  /**
+   * 文本请求体，与 jsonBody 互斥。
+   */
+  bodyText?: string
+  /**
+   * JSON 请求体，与 bodyText 互斥。
+   */
+  jsonBody?: any | null
+  /**
+   * 连接建立超时，单位毫秒，默认 30000。
+   */
+  connectTimeoutMs?: number
+  /**
+   * 打开后无任何字节到达的超时，0 表示不限制，默认 0。
+   */
+  idleTimeoutMs?: number
+  /**
+   * 单次连接总时长上限，0 表示不限制，默认 0。
+   */
+  totalTimeoutMs?: number
+  /**
+   * 自动重连配置，默认关闭。
+   */
+  reconnect?: StreamReconnectOptions
+  /**
+   * 网络与前后台恢复策略，默认关闭。
+   */
+  recovery?: StreamRecoveryOptions
+  /**
+   * 高频回调批处理配置，默认关闭。
+   */
+  batch?: StreamBatchOptions
+  /**
+   * 业务终止帧配置，默认关闭。
+   */
+  terminal?: StreamTerminalOptions
+  /**
+   * 首次请求携带的 Last-Event-ID。
+   */
+  lastEventId?: string
+  /**
+   * 未完成帧最大缓冲字节数，默认 1048576。
+   */
+  maxBufferBytes?: number
+  /**
+   * 单条消息最大字节数，默认 524288。
+   */
+  maxMessageBytes?: number
+  /**
+   * 是否输出精简中文诊断日志，默认 false。
+   */
+  debug?: boolean
+  /**
+   * debug 时是否打印业务载荷，默认 false；生产环境不建议开启。
+   */
+  logPayload?: boolean
+  /**
+   * HTTP 连接打开时触发，所有监听在请求发出前已经完成注册。
+   */
+  onOpen?: (event: StreamOpenEvent) => void
+  /**
+   * 每次收到已正确解码的文本分片时触发。
+   */
+  onChunk?: (event: StreamChunkEvent) => void
+  /**
+   * 批量文本分片回调。启用 batch 且提供本回调后，不再逐条触发 onChunk。
+   * 参数用 Array<any>：iOS 端 UTS 编译器会把数组回调参数编译为 Array<Any>，
+   * 若声明为 Array<StreamChunkEvent> 会导致 ConnectStreamOptions 初始化时
+   * dynamicCast 类型不匹配而闪退（swift_dynamicCastFailure -> fatalError）。
+   */
+  onChunkBatch?: (events: Array<any>) => void
+  /**
+   * 解析出完整 SSE/Line/JSONL/Raw 消息时触发。
+   */
+  onMessage?: (message: StreamMessage) => void
+  /**
+   * 批量完整消息回调。启用 batch 且提供本回调后，不再逐条触发 onMessage。
+   * 参数用 Array<any>，原因同 onChunkBatch（避免 iOS ConnectStreamOptions 初始化崩溃）。
+   */
+  onMessageBatch?: (messages: Array<any>) => void
+  /**
+   * 识别到业务终止帧时触发，早于最终 onComplete。
+   */
+  onTerminal?: (event: StreamTerminalEvent) => void
+  /**
+   * 服务端更新 retry 或客户端等待重连时触发。
+   */
+  onRetry?: (event: StreamRetryEvent) => void
+  /**
+   * 连接状态变化时触发。
+   */
+  onStateChange?: (event: StreamStateEvent) => void
+  /**
+   * 网络或应用前后台状态变化时触发。
+   */
+  onEnvironmentChange?: (event: StreamEnvironmentEvent) => void
+  /**
+   * 连接或解析失败时触发；若后续仍会重连，onComplete 暂不触发。
+   */
+  onError?: (error: StreamFail) => void
+  /**
+   * 连接最终结束时只触发一次。
+   */
+  onComplete?: (event: StreamCompleteEvent) => void
+  /**
+   * 兼容 uni API 风格：首次打开连接时触发。
+   */
+  success?: (event: StreamOpenEvent) => void
+  /**
+   * 兼容 uni API 风格：与 onError 同时触发。
+   */
+  fail?: (error: StreamFail) => void
+  /**
+   * 兼容 uni API 风格：与 onComplete 同时触发。
+   */
+  complete?: (event: StreamCompleteEvent) => void
+}
+
+/**
+ * 流式连接控制对象。
+ */
+export interface StreamConnection {
+  /**
+   * 返回当前连接 ID。
+   */
+  getId(): string
+  /**
+   * 返回当前状态。
+   */
+  getState(): StreamConnectionState
+  /**
+   * 返回当前连接指标的不可变快照。
+   */
+  getMetrics(): StreamMetrics
+  /**
+   * 导出不含凭据和业务载荷的 JSON 诊断报告。
+   */
+  exportDiagnostics(): string
+  /**
+   * 请求立即恢复连接；未启用重连、额度耗尽或连接已关闭时返回 false。
+   */
+  reconnect(reason?: string): boolean
+  /**
+   * 幂等取消连接；重复调用不会重复触发回调。
+   */
+  abort(reason?: string): void
+}
+
+/**
+ * 建立流式连接。
+ */
+export type ConnectStream = (options: ConnectStreamOptions) => StreamConnection
+
+/**
+ * 关闭当前插件创建的全部连接。
+ */
+export type CloseAllStreams = () => void
+
+/**
+ * 获取当前平台能力。
+ */
+export type GetStreamCapabilities = () => StreamCapabilities
+
+/**
+ * 把 App.vue 的前后台生命周期通知给所有活跃流。
+ */
+export type NotifyStreamAppState = (state: StreamAppState) => void
+
+/**
+ * 手动通知网络变化；通常由插件内置网络监听自动调用。
+ */
+export type NotifyStreamNetworkChange = (isConnected: boolean, networkType?: string) => void

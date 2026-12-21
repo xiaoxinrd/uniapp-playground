@@ -4,6 +4,8 @@
             <view class="section">
                 <button class="btn" type="primary" :disabled="running" @click="runAllTests">运行全部合约测试</button>
                 <button class="btn" :disabled="running" @click="runVueUnitTests">仅运行 transport 单元测试</button>
+                <button class="btn" :disabled="running" @click="runRealLlm">运行真实 LLM 测试（真桥 + 真网络）</button>
+                <text class="section__hint">真实 LLM 测试前置：启动 server/mock-stream-server.mjs（.env 配 key）；模拟器/真机需 adb reverse tcp:8787 tcp:8787</text>
             </view>
 
             <view v-for="(r, i) in allResults" :key="i" :class="r.pass ? 'row--pass' : 'row--fail'">
@@ -21,10 +23,11 @@
 
 <script setup lang="uts">
 import { ref } from 'vue'
-import { runScenarios } from '@/tests/chat-scenarios'
-import { createSdkHarness } from '@/uni_modules/uts-ai-sdk/tests/contract-harness'
+import { runScenarios } from '@/uni_modules/uts-ai-sdk-vue/tests/chat-scenarios'
 import { createVueHarness } from '@/uni_modules/uts-ai-sdk-vue/tests/contract-harness'
 import { runTransportUnitTests } from '@/uni_modules/uts-ai-sdk-vue/tests/native-transport.test'
+import { runSseProtocolTests } from '@/uni_modules/uts-ai-sdk-vue/tests/sse-protocol.test'
+import { runRealLlmTests } from '@/uni_modules/uts-ai-sdk-vue/tests/real-llm.test'
 
 interface TestRow {
     label: string
@@ -48,14 +51,6 @@ const doRunAll = async (): Promise<void> => {
     running.value = true
     const rows: Array<TestRow> = []
 
-    log('=== uts-ai-sdk（协议重写版）合约场景 ===')
-    const sdkResults = await runScenarios((): any => createSdkHarness())
-    for (let i = 0; i < sdkResults.length; i++) {
-        const r = sdkResults[i]
-        log(r.pass ? 'PASS ' + r.id + ' ' + r.name : 'FAIL ' + r.id + ' ' + r.name + ' :: ' + r.message)
-        rows.push({ label: 'uts-ai-sdk · ' + r.id + ' ' + r.name, pass: r.pass, message: r.message })
-    }
-
     log('=== uts-ai-sdk-vue（@ai-sdk/vue + transport 版）合约场景 ===')
     const vueResults = await runScenarios((): any => createVueHarness())
     for (let i = 0; i < vueResults.length; i++) {
@@ -70,6 +65,14 @@ const doRunAll = async (): Promise<void> => {
         const r = unitResults[i]
         log(r.pass ? 'PASS unit ' + r.name : 'FAIL unit ' + r.name + ' :: ' + r.message)
         rows.push({ label: 'uts-ai-sdk-vue · unit ' + r.name, pass: r.pass, message: r.message })
+    }
+
+    log('=== uts-ai-sdk-vue SSE 协议层单元测试 ===')
+    const protocolResults = await runSseProtocolTests()
+    for (let i = 0; i < protocolResults.length; i++) {
+        const r = protocolResults[i]
+        log(r.pass ? 'PASS protocol ' + r.name : 'FAIL protocol ' + r.name + ' :: ' + r.message)
+        rows.push({ label: 'uts-ai-sdk-vue · protocol ' + r.name, pass: r.pass, message: r.message })
     }
 
     allResults.value = rows
@@ -87,6 +90,28 @@ const runVueUnitTests = (): void => {
     doRunUnit()
 }
 
+const runRealLlm = (): void => {
+    doRunReal()
+}
+
+const doRunReal = async (): Promise<void> => {
+    running.value = true
+    const rows: Array<TestRow> = []
+    const realResults = await runRealLlmTests()
+    for (let i = 0; i < realResults.length; i++) {
+        const r = realResults[i]
+        log(r.pass ? 'PASS real-llm ' + r.name : 'FAIL real-llm ' + r.name + ' :: ' + r.message)
+        rows.push({ label: 'uts-ai-sdk-vue · real-llm ' + r.name, pass: r.pass, message: r.message })
+    }
+    allResults.value = rows
+    let passCount = 0
+    for (let i = 0; i < rows.length; i++) {
+        if (rows[i].pass) passCount++
+    }
+    summary.value = '结果：' + passCount.toString() + '/' + rows.length.toString() + ' 通过'
+    running.value = false
+}
+
 const doRunUnit = async (): Promise<void> => {
     running.value = true
     const rows: Array<TestRow> = []
@@ -95,6 +120,12 @@ const doRunUnit = async (): Promise<void> => {
         const r = unitResults[i]
         log(r.pass ? 'PASS unit ' + r.name : 'FAIL unit ' + r.name + ' :: ' + r.message)
         rows.push({ label: 'uts-ai-sdk-vue · unit ' + r.name, pass: r.pass, message: r.message })
+    }
+    const protocolResults = await runSseProtocolTests()
+    for (let i = 0; i < protocolResults.length; i++) {
+        const r = protocolResults[i]
+        log(r.pass ? 'PASS protocol ' + r.name : 'FAIL protocol ' + r.name + ' :: ' + r.message)
+        rows.push({ label: 'uts-ai-sdk-vue · protocol ' + r.name, pass: r.pass, message: r.message })
     }
     allResults.value = rows
     let passCount = 0
@@ -124,6 +155,12 @@ const doRunUnit = async (): Promise<void> => {
     .btn {
         margin-top: 12rpx;
         margin-bottom: 12rpx;
+    }
+
+    .section__hint {
+        margin-top: 8rpx;
+        font-size: 22rpx;
+        color: #999999;
     }
 
     .row--pass {

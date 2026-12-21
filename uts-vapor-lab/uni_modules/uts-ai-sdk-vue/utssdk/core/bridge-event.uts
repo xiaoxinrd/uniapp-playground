@@ -1,0 +1,66 @@
+/**
+ * 原生桥事件对象构造（web / app-android 共用）
+ *
+ * 经 JSON 字符串构造 UTSJSONObject，保证跨编译目标行为一致。
+ *
+ * payload 事件 = 一条完整 SSE 事件帧（规范分帧，见 core/stream-parser.uts）：
+ * - type: 'payload'（桥事件类型）
+ * - event: SSE event 字段（默认 'message'）
+ * - data:  SSE data 字段（多行以 \n 连接）
+ * - id / retry: 事件自带字段，未携带时键省略
+ * done / error 维持 0.1.0 契约不变。
+ */
+import { STREAM_EVENT_PAYLOAD, STREAM_EVENT_DONE, STREAM_EVENT_ERROR } from '../interface.uts'
+import { SseEventFrame } from './stream-parser.uts'
+
+/** JSON 字符串转义（事件对象构造用，行为跨目标一致） */
+function jsonEscape(s: string): string {
+    let out = ''
+    for (let i = 0; i < s.length; i++) {
+        const c = s.charAt(i)
+        if (c == '"') {
+            out = out + '\\"'
+        } else if (c == '\\') {
+            out = out + '\\\\'
+        } else if (c == '\n') {
+            out = out + '\\n'
+        } else if (c == '\r') {
+            out = out + '\\r'
+        } else if (c == '\t') {
+            out = out + '\\t'
+        } else {
+            out = out + c
+        }
+    }
+    return out
+}
+
+export function payloadEvent(frame: SseEventFrame): UTSJSONObject {
+    let json = '{"type":"' + STREAM_EVENT_PAYLOAD + '","event":"' + jsonEscape(frame.event) + '","data":"' + jsonEscape(frame.data) + '"'
+    const id = frame.id
+    if (id != null) {
+        json = json + ',"id":"' + jsonEscape(id) + '"'
+    }
+    const retry = frame.retry
+    if (retry != null) {
+        json = json + ',"retry":' + retry.toString()
+    }
+    json = json + '}'
+    const ev = JSON.parseObject(json)
+    if (ev != null) {
+        return ev
+    }
+    return JSON.parseObject('{"type":"payload","event":"message","data":""}') as UTSJSONObject
+}
+
+export function doneEvent(): UTSJSONObject {
+    return JSON.parseObject('{"type":"' + STREAM_EVENT_DONE + '"}') as UTSJSONObject
+}
+
+export function errorEvent(code: number, message: string): UTSJSONObject {
+    const ev = JSON.parseObject('{"type":"' + STREAM_EVENT_ERROR + '","code":' + code.toString() + ',"message":"' + jsonEscape(message) + '"}')
+    if (ev != null) {
+        return ev
+    }
+    return JSON.parseObject('{"type":"error","code":0,"message":"unknown"}') as UTSJSONObject
+}

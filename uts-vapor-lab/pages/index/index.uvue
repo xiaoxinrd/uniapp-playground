@@ -7,17 +7,17 @@
 
         <view class="card">
             <text class="card-title">测试入口</text>
-            <view class="entry" @click="goChat">
-                <text class="entry__name">uts-ai-sdk · useChat 流式对话</text>
-                <text class="entry__desc">协议重写版，mock 离线 / 真实 SSE 双模式</text>
-            </view>
             <view class="entry" @click="goChat2">
                 <text class="entry__name">uts-ai-sdk-vue · @ai-sdk/vue + ChatTransport</text>
-                <text class="entry__desc">原包 Chat 类 + 自定义 transport 桥，双包对照</text>
+                <text class="entry__desc">原包 Chat 类 + 自定义 transport 桥（mock 离线 / 真实 SSE 双模式）</text>
+            </view>
+            <view class="entry" @click="goChat3">
+                <text class="entry__name">uts-ai-sdk-vue · 真实 LLM（OpenAI 兼容协议）</text>
+                <text class="entry__desc">经本机 /api/llm/chat 代理直连智谱等 OpenAI 兼容上游，需先启动 mock-stream-server</text>
             </view>
             <view class="entry" @click="goTests">
-                <text class="entry__name">双包合约测试</text>
-                <text class="entry__desc">同一场景清单分别验证两个包，保证功能一致</text>
+                <text class="entry__name">插件合约测试</text>
+                <text class="entry__desc">合约场景 + transport 单元测试 + SSE 协议层单元测试</text>
             </view>
         </view>
 
@@ -38,15 +38,15 @@
 </template>
 
 <script setup lang="uts">
-const goChat = (): void => {
-    uni.navigateTo({
-        url: '/pages/chat/chat'
-    })
-}
-
 const goChat2 = (): void => {
     uni.navigateTo({
         url: '/pages/chat2/chat2'
+    })
+}
+
+const goChat3 = (): void => {
+    uni.navigateTo({
+        url: '/pages/chat3/chat3'
     })
 }
 

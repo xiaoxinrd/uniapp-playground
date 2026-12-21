@@ -16,7 +16,13 @@
 /**
  * 流事件监听器（单函数回调，跨语言最稳形态）
  * event 字段：
- * - type: 'payload' 时 payload 为一条 SSE data 负载（JSON 字符串，含 UI Message Stream 协议事件）
+ * - type: 'payload' 时为一条完整 SSE 事件帧（规范分帧，event:/data:/id:/retry: 完整透出）：
+ *   - event: string   SSE event 字段（默认 'message'）
+ *   - data:  string   SSE data 字段（同事件多行 data 以 \n 连接）
+ *   - id?:   string   事件自带 id 字段（未携带时键省略）
+ *   - retry?: number  事件自带 retry 字段，毫秒（未携带时键省略）
+ *   （业务协议语义——payload 如何解析为 UIMessageChunk——由 js 层 protocol 注入决定，
+ *    见 composables/sse-protocol.ts，本桥不理解任何业务协议）
  * - type: 'done'    时表示流正常结束（服务端关闭或连接 EOF）
  * - type: 'error'   时 code 为错误码、message 为错误描述
  */
@@ -29,13 +35,30 @@ export const STREAM_EVENT_ERROR: string = 'error'
 
 /**
  * 启动一条流式请求。
- * options 字段：
- * - api: string                     服务端端点（返回 AI SDK v5 UI Message Stream）
- * - headers: UTSJSONObject | null   额外请求头
- * - body: string                    完整请求体 JSON 字符串（由 js 层组装，含 id/trigger/messages）
+ * ⚠️ 参数只允许可空原语（string/number/boolean/null）：
+ * H5 端 js→UTS 无桥接层，普通对象会原样透传（没有 UTSJSONObject 方法），
+ * 对象参数一律用 JSON 字符串表达（如 headersJson），由 UTS 侧 JSON.parseObject 还原。
+ * - api: string                    服务端端点（SSE 响应）
+ * - headersJson: string | null     额外请求头的 JSON 字符串（如 '{"Authorization":"Bearer x"}'），无则 null
+ * - body: string                   完整请求体 JSON 字符串（由 js 层组装，含 id/trigger/messages）
  * 返回 streamId，用于 stopChatStream。
  */
-export type StartChatStream = (options: UTSJSONObject, listener: ChatStreamListener) => string
+export type StartChatStream = (api: string, headersJson: string | null, body: string, listener: ChatStreamListener) => string
 
 /** 中断一条流（已结束/不存在的 id 静默忽略） */
 export type StopChatStream = (streamId: string) => void
+
+/**
+ * 拉取一条流上积压的桥事件（同步）。
+ *
+ * ⚠️ 事件投递采用「队列 + 拉取」而非逐帧推送：实测 Android 端 UTS 运行时对
+ * js 回调的异步多次调用在首次之后会静默失效（无异常、无 ANR），故 Kotlin 侧
+ * 只把事件写入内存队列（ConcurrentLinkedQueue），js 侧经本函数同步拉取
+ * （string 跨语言已被验证可靠），并以极少量轻通知（type='notify'）加速首帧，
+ * 通知丢失由 js 侧轮询兜底。
+ *
+ * 返回 JSON 字符串：'{"events":[{type,...},...]}'（events 为桥事件数组，
+ * 结构见 ChatStreamListener 注释；done/error 也作为事件入队）。
+ * 无积压事件返回 '{"events":[]}'；streamId 不存在返回 ''。
+ */
+export type PollBridgeEvents = (streamId: string) => string

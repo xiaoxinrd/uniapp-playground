@@ -4,11 +4,14 @@ uni-app x 蒸汽模式（vapor）UTS 插件开发与测试工程。
 
 ## 已有插件
 
-- **uts-ai-sdk**（`uni_modules/uts-ai-sdk`）：`@ai-sdk/vue` v5 的蒸汽模式迁移版，流式对话 useChat，兼容 H5 与 Android，测试页 `pages/chat/chat.uvue`（默认 mock 离线模式，无需后端）。详见插件内 readme.md
+- **uts-ai-sdk-vue**（`uni_modules/uts-ai-sdk-vue`）：`@ai-sdk/vue` 原包 + 自定义 ChatTransport 路线，流式对话 useChat，兼容 H5 与 Android（蒸汽模式）。测试页 `pages/chat2/chat2.uvue`（mock 离线模式）、`pages/chat3/chat3.uvue`（真实 LLM，经 `/api/llm/chat` 代理）、合约测试 `pages/tests/plugin-tests.uvue`。详见插件内 readme.md
 
 ## 本地测试服务
 
-`server/mock-stream-server.mjs`：零依赖 Node 服务，按 AI SDK v5 UI Message Stream 协议回显流式回复。
+`server/mock-stream-server.mjs`：零依赖 Node 服务，两个端点：
+
+- `POST /api/chat` —— 按 AI SDK v5 UI Message Stream 协议回显流式回复（离线验证原生 SSE 链路）
+- `POST /api/llm/chat` —— OpenAI 兼容 LLM 透传代理（key 在 `.env`，见 `.env.example`；智谱/DeepSeek 等通用）
 
 ```bash
 node server/mock-stream-server.mjs
@@ -17,7 +20,7 @@ node server/mock-stream-server.mjs
 #           （本机模拟器 NAT 受 Clash TUN 影响不可用，10.0.2.2 不通，故用 reverse 隧道）
 ```
 
-聊天页 `pages/chat/chat.uvue` 的 `API_URL` 当前指向该服务；改回 `'mock'` 可离线联调。
+聊天页 `pages/chat2/chat2.uvue` 的 `API_URL` 当前指向该服务；改回 `'mock'` 可离线联调。
 
 ## 已验证（HBuilderX 5.39 + Android 17 模拟器，蒸汽模式）
 

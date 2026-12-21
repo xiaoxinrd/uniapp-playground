@@ -1,8 +1,8 @@
 {
   "id": "uts-ai-sdk-vue",
   "displayName": "uts-ai-sdk-vue",
-  "version": "0.1.0",
-  "description": "@ai-sdk/vue 原包 + 自定义 ChatTransport 路线的原生传输桥：提供回调式流式传输 API（SSE 分帧 + 中断），上层状态机由 @ai-sdk 的 Chat 类接管",
+  "version": "0.3.1",
+  "description": "@ai-sdk/vue 原包 + 自定义 ChatTransport 路线的原生传输桥：规范级 SSE 分帧 + 中断，后端协议解析可注入（内置 UI Message Stream / OpenAI 兼容），上层状态机由 @ai-sdk 的 Chat 类接管",
   "keywords": [
     "uts",
     "ai-sdk",

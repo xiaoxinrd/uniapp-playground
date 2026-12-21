@@ -1,0 +1,315 @@
+/**
+ * lucis-sse Android 平台入口。
+ *
+ * 使用 HttpURLConnection 在后台线程读取响应流，通过 Handler(mainLooper)
+ * 切回主线程后再交给引擎，保证引擎永远单线程、回调安全。
+ *
+ * 接入提示：
+ * - 首次接入或升级原生代码后必须重新制作自定义基座；
+ * - Thread 的 SAM lambda、ByteArray ↔ Uint8Array 转换、String.toByteArray()
+ *   三个点在打自定义基座时需重点验证（不同 HBuilderX 版本 UTS 行为可能有差异）。
+ */
+
+import { UTSAndroid } from "io.dcloud.uts"
+import URL from "java.net.URL"
+import HttpURLConnection from "java.net.HttpURLConnection"
+
+// 2026-08-17 重新编译标记（修复云打包 gradle 找不到模块问题）
+import InputStream from "java.io.InputStream"
+import OutputStream from "java.io.OutputStream"
+import Handler from "android.os.Handler"
+import Looper from "android.os.Looper"
+import Thread from "java.lang.Thread"
+import SimpleDateFormat from "java.text.SimpleDateFormat"
+import Locale from "java.util.Locale"
+import {
+  ConnectStreamOptions,
+  StreamConnection,
+  StreamCapabilities,
+  StreamAppState,
+  StreamHeader,
+  StreamMethod,
+  StreamProtocol
+} from "../interface.uts"
+import {
+  StreamEngine,
+  StreamPlatformServices,
+  StreamTransportSpec,
+  StreamTransportEvents,
+  StreamTransport,
+  StreamTransportFactory
+} from "../engine.uts"
+
+// 当前活跃连接注册表
+const active = new Map<string, StreamEngine>()
+
+let nextId = 0
+let networkListenerRegistered = false
+
+/**
+ * 把 ByteArray 的一段拷贝成 Uint8Array（逐元素拷贝，避开跨桥转换差异）。
+ */
+function toUint8Array(data: ByteArray, length: Int): Uint8Array {
+  // 逐元素无符号化后交给 Uint8Array 构造函数，规避 App 端索引赋值类型限制。
+  // 注意循环变量必须显式为 Int，ByteArray 的索引参数类型是 Int。
+  const nums: Array<number> = []
+  for (let i: Int = 0; i < length; i++) {
+    nums.push(data[i].toInt() & 0xff)
+  }
+  return new Uint8Array(nums)
+}
+
+function buildServices(): StreamPlatformServices {
+  const mainHandler = new Handler(Looper.getMainLooper())
+  const services = new StreamPlatformServices()
+  services.platformName = 'app-android'
+  services.now = (): number => Date.now()
+  // setTimeout 在 App 端可用；引擎从主线程调度，回调仍回到主线程。
+  services.schedule = (delayMs: number, fn: () => void): number => setTimeout(fn, delayMs) as number
+  services.cancel = (id: number): void => {
+    clearTimeout(id)
+  }
+  // 切回主线程再执行，保证引擎单线程。
+  services.dispatch = (fn: () => void): void => {
+    mainHandler.post(fn)
+  }
+  services.parseHttpDateMs = (dateString: string): number => {
+    try {
+      const fmt = new SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss z", Locale.US)
+      const parsed = fmt.parse(dateString)
+      if (parsed != null) {
+        return parsed.getTime()
+      }
+      return -1
+    } catch (e) {
+      return -1
+    }
+  }
+  services.onClosed = (connectionId: string): void => {
+    active.delete(connectionId)
+  }
+  return services
+}
+
+function buildTransportFactory(): StreamTransportFactory {
+  const mainHandler = new Handler(Looper.getMainLooper())
+  return (spec: StreamTransportSpec, events: StreamTransportEvents): StreamTransport => {
+    let connection: HttpURLConnection | null = null
+    let cancelled = false
+
+    const thread = new Thread(() => {
+      try {
+        const url = new URL(spec.url)
+        connection = url.openConnection() as HttpURLConnection
+        connection.setConnectTimeout(spec.connectTimeoutMs.toInt())
+        // 不设读超时：空闲检测交给引擎的 idleTimeoutMs，避免误杀长连接。
+        connection.setReadTimeout(0)
+        connection.setRequestMethod(spec.method)
+
+        const hn = spec.headers.length
+        for (let i = 0; i < hn; i++) {
+          connection.setRequestProperty(spec.headers[i].name, spec.headers[i].value)
+        }
+
+        if (spec.bodyText.length > 0) {
+          connection.setDoOutput(true)
+          const output: OutputStream = connection.getOutputStream()
+          output.write(spec.bodyText.toByteArray())
+          output.flush()
+          output.close()
+        }
+
+        const code: Int = connection.getResponseCode()
+
+        // 响应头：HttpURLConnection 按序号返回键 / 值，避免 Map 遍历的类型差异。
+        const headerList: Array<StreamHeader> = []
+        let index: Int = 0
+        while (true) {
+          const key = connection.getHeaderFieldKey(index)
+          if (key == null) {
+            break
+          }
+          const value = connection.getHeaderField(key)
+          if (value != null) {
+            headerList.push({ name: key, value: value } as StreamHeader)
+          }
+          index += 1
+        }
+
+        mainHandler.post(() => {
+          events.onOpen(code, headerList)
+        })
+
+        if (code < 200 || code >= 300) {
+          connection.disconnect()
+          return
+        }
+
+        const input: InputStream = connection.getInputStream()
+        const buffer: ByteArray = ByteArray(8192)
+        while (!cancelled) {
+          const n: Int = input.read(buffer)
+          if (n <= 0) {
+            break
+          }
+          const bytes = toUint8Array(buffer, n)
+          mainHandler.post(() => {
+            events.onBytes(bytes)
+          })
+        }
+        if (!cancelled) {
+          mainHandler.post(() => {
+            events.onEnded()
+          })
+        }
+      } catch (e) {
+        if (!cancelled) {
+          mainHandler.post(() => {
+            events.onError(9098003, e.toString())
+          })
+        }
+      } finally {
+        try {
+          if (connection != null) {
+            connection.disconnect()
+          }
+        } catch (e) {
+          // 忽略关闭异常
+        }
+      }
+    })
+    thread.start()
+
+    return new StreamTransport(() => {
+      cancelled = true
+      try {
+        if (connection != null) {
+          connection.disconnect()
+        }
+      } catch (e) {
+        // 忽略取消异常
+      }
+    })
+  }
+}
+
+/**
+ * 建立流式连接。
+ *
+ * @UTSJS.keepAlive 保持 options 内全部回调持续存活：
+ * 流式连接的回调（onMessage/onStateChange 等）需在连接生命周期内多次触发，
+ * 默认策略下回调触发一次即被回收，会导致控制台报"回调函数已释放"。
+ */
+@UTSJS.keepAlive
+export function connectStream(options: ConnectStreamOptions): StreamConnection {
+  const id = 'lucis-sse-' + (nextId++).toString()
+  const engine = new StreamEngine(id, options, buildServices(), buildTransportFactory())
+  engine.start()
+  active.set(id, engine)
+  ensureNetworkListener()
+  return engine as StreamConnection
+}
+
+/**
+ * 测试：on 开头 + 单个 callback 参数，验证 uni-app Vue2 App 端回调能否持续触发。
+ * 若三次回调都能打印，说明 on 开头方案在 Vue2 有效。
+ */
+export function onStreamKeepAliveTest(callback: (msg: string) => void): void {
+  callback('msg-1')
+  callback('msg-2')
+  callback('msg-3')
+}
+
+/**
+ * 关闭当前插件创建的全部连接。
+ */
+export function closeAllStreams(): void {
+  active.forEach((engine: StreamEngine) => {
+    // UTS App 端接口可选参数会编译为必填，需显式传参。
+    engine.abort('')
+  })
+  active.clear()
+}
+
+/**
+ * 获取当前平台能力。
+ */
+export function getStreamCapabilities(): StreamCapabilities {
+  return {
+    supported: true,
+    platform: 'app-android',
+    protocols: ['sse', 'line', 'jsonl', 'raw'] as Array<StreamProtocol>,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as Array<StreamMethod>,
+    customHeaders: true,
+    requestBody: true,
+    reconnect: true,
+    responseStatus: true,
+    requiresCustomBase: true,
+    notes: 'Android 使用 HttpURLConnection；首次接入需制作自定义基座'
+  } as StreamCapabilities
+}
+
+/**
+ * 把 App.vue 的前后台生命周期通知给所有活跃流。
+ */
+export function notifyStreamAppState(state: StreamAppState): void {
+  active.forEach((engine: StreamEngine) => {
+    engine.onAppState(state)
+  })
+}
+
+/**
+ * 手动通知网络变化；Android 端 uni.onNetworkStatusChange 可用时会自动调用。
+ */
+export function notifyStreamNetworkChange(isConnected: boolean, networkType?: string): void {
+  active.forEach((engine: StreamEngine) => {
+    engine.onNetworkChange(isConnected, networkType == null ? 'unknown' : networkType)
+  })
+}
+
+function ensureNetworkListener(): void {
+  if (networkListenerRegistered) {
+    return
+  }
+  networkListenerRegistered = true
+  try {
+    // 参数类型交给 UTS 推断，避免 App 端对 any 属性访问的编译限制。
+    uni.onNetworkStatusChange((res): void => {
+      notifyStreamNetworkChange(res.isConnected, res.networkType)
+    })
+  } catch (e) {
+    // 该平台不支持网络监听时忽略
+  }
+}
+
+// 重导出全部公开类型，供 uni-app x 的强类型导入使用。
+export type {
+  StreamProtocol,
+  StreamMethod,
+  StreamConnectionState,
+  StreamCompleteReason,
+  StreamErrorCode,
+  StreamHeader,
+  StreamRemoteEndPolicy,
+  StreamRetryPolicyOptions,
+  StreamReconnectOptions,
+  StreamAppState,
+  StreamRecoverySource,
+  StreamRecoveryOptions,
+  StreamBatchOptions,
+  StreamTerminalSource,
+  StreamTerminalOptions,
+  StreamMetrics,
+  StreamEnvironmentEvent,
+  StreamOpenEvent,
+  StreamChunkEvent,
+  StreamMessage,
+  StreamTerminalEvent,
+  StreamRetryEvent,
+  StreamStateEvent,
+  StreamCompleteEvent,
+  StreamFail,
+  StreamCapabilities,
+  ConnectStreamOptions,
+  StreamConnection
+} from "../interface.uts"

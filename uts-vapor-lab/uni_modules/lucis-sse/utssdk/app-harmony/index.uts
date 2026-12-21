@@ -1,0 +1,243 @@
+/**
+ * lucis-sse HarmonyOS 平台入口。
+ *
+ * 使用 @ohos.net.http 的 requestInStream + on('dataReceive') 源码实现真实流式，
+ * 不依赖加密的 module.har，规避插件导入或云打包时找不到 HAR 的问题。
+ *
+ * 接入提示：
+ * - 首次接入需重新制作 HarmonyOS 自定义基座 / HAP；
+ * - requestInStream 的 headersReceive 先以状态码 0 打开连接，
+ *   最终 HTTP 状态码由 requestInStream 回调补全（非 2xx 会走 9098007）。
+ */
+
+import http from '@ohos.net.http'
+import {
+  ConnectStreamOptions,
+  StreamConnection,
+  StreamCapabilities,
+  StreamAppState,
+  StreamHeader,
+  StreamMethod,
+  StreamProtocol
+} from '../interface.uts'
+import {
+  StreamEngine,
+  StreamPlatformServices,
+  StreamTransportSpec,
+  StreamTransportEvents,
+  StreamTransport,
+  StreamTransportFactory
+} from '../engine.uts'
+
+// 当前活跃连接注册表
+const active = new Map<string, StreamEngine>()
+
+let nextId = 0
+let networkListenerRegistered = false
+
+function toHeaderList(header: Object): Array<StreamHeader> {
+  const out: Array<StreamHeader> = []
+  const keys = Object.keys(header)
+  const kn = keys.length
+  for (let i = 0; i < kn; i++) {
+    const key = keys[i]
+    const value = (header as Record<string, string>)[key]
+    if (value != null) {
+      out.push({ name: key, value: value } as StreamHeader)
+    }
+  }
+  return out
+}
+
+function buildServices(): StreamPlatformServices {
+  const services = new StreamPlatformServices()
+  services.platformName = 'app-harmony'
+  services.now = (): number => Date.now()
+  services.schedule = (delayMs: number, fn: () => void): number => setTimeout(fn, delayMs) as number
+  services.cancel = (id: number): void => {
+    clearTimeout(id)
+  }
+  // requestInStream 回调在同一事件循环内串行触发，可直接执行。
+  services.dispatch = (fn: () => void): void => {
+    fn()
+  }
+  services.parseHttpDateMs = (dateString: string): number => Date.parse(dateString)
+  services.onClosed = (connectionId: string): void => {
+    active.delete(connectionId)
+  }
+  return services
+}
+
+function buildTransportFactory(): StreamTransportFactory {
+  return (spec: StreamTransportSpec, events: StreamTransportEvents): StreamTransport => {
+    const httpRequest = http.createHttp()
+    let destroyed = false
+
+    httpRequest.on('headersReceive', (header: Object): void => {
+      if (destroyed) {
+        return
+      }
+      // 先以 0 打开（状态码可能由 requestInStream 回调补全），首包不丢。
+      events.onOpen(0, toHeaderList(header))
+    })
+
+    httpRequest.on('dataReceive', (data: ArrayBuffer): void => {
+      if (destroyed) {
+        return
+      }
+      events.onBytes(new Uint8Array(data))
+    })
+
+    httpRequest.on('dataEnd', (): void => {
+      if (destroyed) {
+        return
+      }
+      events.onEnded()
+    })
+
+    const headerMap = {} as Record<string, string>
+    const hn = spec.headers.length
+    for (let i = 0; i < hn; i++) {
+      headerMap[spec.headers[i].name] = spec.headers[i].value
+    }
+
+    const options = {
+      method: spec.method,
+      header: headerMap,
+      extraData: spec.bodyText.length > 0 ? spec.bodyText : '',
+      connectTimeout: spec.connectTimeoutMs,
+      readTimeout: 0
+    } as http.HttpRequestOptions
+
+    httpRequest.requestInStream(spec.url, options, (err: Error, code: number): void => {
+      if (destroyed) {
+        return
+      }
+      if (err != null) {
+        events.onError(9098003, String(err.message))
+        return
+      }
+      // 非 2xx：用真实状态码重新上报，引擎走 9098007 与重连策略。
+      if (code != 0 && (code < 200 || code >= 300)) {
+        events.onOpen(code, [] as Array<StreamHeader>)
+      }
+    })
+
+    return new StreamTransport(() => {
+      destroyed = true
+      try {
+        httpRequest.off('headersReceive')
+        httpRequest.off('dataReceive')
+        httpRequest.off('dataEnd')
+        httpRequest.destroy()
+      } catch (e) {
+        // 忽略取消异常
+      }
+    })
+  }
+}
+
+/**
+ * 建立流式连接。
+ */
+export function connectStream(options: ConnectStreamOptions): StreamConnection {
+  const id = 'lucis-sse-' + (nextId++).toString()
+  const engine = new StreamEngine(id, options, buildServices(), buildTransportFactory())
+  engine.start()
+  active.set(id, engine)
+  ensureNetworkListener()
+  return engine as StreamConnection
+}
+
+/**
+ * 关闭当前插件创建的全部连接。
+ */
+export function closeAllStreams(): void {
+  active.forEach((engine: StreamEngine) => {
+    // UTS App 端接口可选参数会编译为必填，需显式传参。
+    engine.abort('')
+  })
+  active.clear()
+}
+
+/**
+ * 获取当前平台能力。
+ */
+export function getStreamCapabilities(): StreamCapabilities {
+  return {
+    supported: true,
+    platform: 'app-harmony',
+    protocols: ['sse', 'line', 'jsonl', 'raw'] as Array<StreamProtocol>,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as Array<StreamMethod>,
+    customHeaders: true,
+    requestBody: true,
+    reconnect: true,
+    responseStatus: true,
+    requiresCustomBase: true,
+    notes: 'HarmonyOS 使用 @ohos.net.http requestInStream 源码实现；需自定义基座/HAP'
+  } as StreamCapabilities
+}
+
+/**
+ * 把 App.vue 的前后台生命周期通知给所有活跃流。
+ */
+export function notifyStreamAppState(state: StreamAppState): void {
+  active.forEach((engine: StreamEngine) => {
+    engine.onAppState(state)
+  })
+}
+
+/**
+ * 手动通知网络变化；HarmonyOS 端 uni.onNetworkStatusChange 可用时会自动调用。
+ */
+export function notifyStreamNetworkChange(isConnected: boolean, networkType?: string): void {
+  active.forEach((engine: StreamEngine) => {
+    engine.onNetworkChange(isConnected, networkType == null ? 'unknown' : networkType)
+  })
+}
+
+function ensureNetworkListener(): void {
+  if (networkListenerRegistered) {
+    return
+  }
+  networkListenerRegistered = true
+  try {
+    uni.onNetworkStatusChange((res: UniNamespace.OnNetworkStatusChangeSuccess): void => {
+      notifyStreamNetworkChange(res.isConnected, res.networkType)
+    })
+  } catch (e) {
+    // 该平台不支持网络监听时忽略
+  }
+}
+
+// 重导出全部公开类型，供 uni-app x 的强类型导入使用。
+export type {
+  StreamProtocol,
+  StreamMethod,
+  StreamConnectionState,
+  StreamCompleteReason,
+  StreamErrorCode,
+  StreamHeader,
+  StreamRemoteEndPolicy,
+  StreamRetryPolicyOptions,
+  StreamReconnectOptions,
+  StreamAppState,
+  StreamRecoverySource,
+  StreamRecoveryOptions,
+  StreamBatchOptions,
+  StreamTerminalSource,
+  StreamTerminalOptions,
+  StreamMetrics,
+  StreamEnvironmentEvent,
+  StreamOpenEvent,
+  StreamChunkEvent,
+  StreamMessage,
+  StreamTerminalEvent,
+  StreamRetryEvent,
+  StreamStateEvent,
+  StreamCompleteEvent,
+  StreamFail,
+  StreamCapabilities,
+  ConnectStreamOptions,
+  StreamConnection
+} from '../interface.uts'

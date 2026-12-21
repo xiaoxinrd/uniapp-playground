@@ -1,0 +1,121 @@
+/**
+ * 纯 UTS 增量 UTF-8 解码器。
+ *
+ * 所有平台统一使用本实现，规避各端 TextDecoder 兼容性差异：
+ * - 保留跨网络分片的不完整多字节尾部，中文 / Emoji 不会因分片乱码；
+ * - 非法字节或连接结束时的残留不完整序列不抛出异常（iOS UTS 无法为函数
+ *   声明 throws，throw 语句无法编译），改为记录在 lastError，由引擎读取
+ *   并映射为错误码 9098009。
+ *
+ * 不依赖任何平台 API，可在 Node 下用类型剥离方式直接运行做单测。
+ */
+export class Utf8Decoder {
+  private pending: Array<number> = []
+  /** 最近一次解码失败的错误信息；为 null 表示未出错。 */
+  lastError: string | null = null
+
+  /**
+   * 追加一个网络分片并解码。返回本次能完整解码出的文本；
+   * 结尾不完整的多字节序列保留到下一次 push / flush。
+   */
+  push(bytes: Uint8Array): string {
+    this.lastError = null
+    const n = bytes.length
+    for (let i = 0; i < n; i++) {
+      this.pending.push(bytes[i])
+    }
+    return this.decodeAll()
+  }
+
+  /**
+   * 流结束时的收尾解码；若仍残留不完整序列则记录错误到 lastError。
+   */
+  flush(): string {
+    this.lastError = null
+    const out = this.decodeAll()
+    if (this.pending.length > 0) {
+      this.lastError = 'utf8 sequence incomplete at end of stream'
+      this.pending = []
+    }
+    return out
+  }
+
+  /**
+   * 尽量解码 pending 队列，把不完整尾部留在队列中并移除已消费前缀。
+   * 遇到非法字节时记录错误到 lastError 并停止本次解码。
+   */
+  private decodeAll(): string {
+    let out = ''
+    const arr = this.pending
+    let pos = 0
+    const n = arr.length
+    while (pos < n) {
+      const b = arr[pos]
+      if (b < 0x80) {
+        out += String.fromCharCode(b)
+        pos += 1
+        continue
+      }
+      // 根据首字节前缀决定序列长度（UTF-8 最长 4 字节）。
+      let len = 0
+      if (b >= 0xc2 && b <= 0xdf) {
+        len = 2
+      } else if (b >= 0xe0 && b <= 0xef) {
+        len = 3
+      } else if (b >= 0xf0 && b <= 0xf4) {
+        len = 4
+      } else {
+        this.lastError = 'invalid utf8 leading byte'
+        this.pending = []
+        return out
+      }
+      // 序列在分片边界未完整，保留为尾部等待下一次 push。
+      if (pos + len > n) {
+        break
+      }
+      let cp = b & (len == 2 ? 0x1f : len == 3 ? 0x0f : 0x07)
+      let bad = false
+      for (let k = 1; k < len; k++) {
+        const c = arr[pos + k]
+        if ((c & 0xc0) != 0x80) {
+          bad = true
+          break
+        }
+        cp = (cp << 6) | (c & 0x3f)
+      }
+      // 拒绝过长编码 / 代理区 / 越界码点。
+      if (
+        bad ||
+        (len == 2 && cp < 0x80) ||
+        (len == 3 && cp < 0x800) ||
+        (len == 4 && cp < 0x10000) ||
+        cp > 0x10ffff ||
+        (cp >= 0xd800 && cp <= 0xdfff)
+      ) {
+        this.lastError = bad ? 'invalid utf8 continuation byte' : 'invalid utf8 codepoint'
+        this.pending = []
+        return out
+      }
+      // 部分 UTS 编译端（如 App-Android/Kotlin）没有 String.fromCodePoint，
+      // 这里按码点范围用 UTF-16 编码补齐（BMP 直接 fromCharCode，增补平面用代理对）。
+      if (cp <= 0xffff) {
+        out += String.fromCharCode(cp)
+      } else {
+        const offset: number = cp - 0x10000
+        const high: number = 0xd800 + (offset >> 10)
+        const low: number = 0xdc00 + (offset & 0x3ff)
+        out += String.fromCharCode(high)
+        out += String.fromCharCode(low)
+      }
+      pos += len
+    }
+    if (pos > 0) {
+      const rest: Array<number> = []
+      for (let i = pos; i < n; i++) {
+        rest.push(arr[i])
+      }
+      this.pending = rest
+    }
+    return out
+  }
+}

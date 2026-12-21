@@ -1,0 +1,164 @@
+import {
+	ConnectStreamOptions,
+	StreamConnection,
+	StreamConnectionState,
+	StreamMetrics,
+	StreamCapabilities,
+	StreamAppState,
+	StreamCompleteEvent,
+	StreamFail,
+	StreamCompleteReason
+} from './interface.uts'
+import { createStreamFail } from './unierror.uts'
+
+/**
+ * 兜底入口：当编译目标没有对应的平台实现目录时使用。
+ * 能力矩阵返回 supported=false，connectStream 立即以 9098002 结束。
+ * 五个目标平台（Android / iOS / HarmonyOS / Web / 微信小程序）都有各自目录，
+ * 编译时平台目录优先，本文件只用于未覆盖平台。
+ */
+
+const NOT_SUPPORTED_PLATFORM = 'unknown'
+
+class NotSupportedConnection implements StreamConnection {
+	private id : string
+	private state : StreamConnectionState
+	private completed : boolean
+
+	constructor() {
+		this.id = 'not-supported'
+		this.state = 'closed'
+		this.completed = false
+	}
+
+	getId() : string {
+		return this.id
+	}
+
+	getState() : StreamConnectionState {
+		return this.state
+	}
+
+	getMetrics() : StreamMetrics {
+		return {
+			connectionId: this.id,
+			state: this.state,
+			createdAtMs: 0,
+			openedAtMs: 0,
+			firstByteAtMs: 0,
+			completedAtMs: 0,
+			connectDurationMs: 0,
+			firstByteDurationMs: 0,
+			durationMs: 0,
+			receivedBytes: 0,
+			chunkCount: 0,
+			messageCount: 0,
+			errorCount: 0,
+			reconnectCount: 0,
+			retryAfterCount: 0,
+			retryDelayMsTotal: 0,
+			retryBudgetExhaustedCount: 0,
+			terminalMatchCount: 0,
+			batchFlushCount: 0,
+			networkChangeCount: 0,
+			foregroundRecoveryCount: 0
+		} as StreamMetrics
+	}
+
+	exportDiagnostics() : string {
+		return '{}'
+	}
+
+	reconnect(reason ?: string) : boolean {
+		return false
+	}
+
+	abort(reason ?: string) : void {
+		this.completed = true
+	}
+}
+
+export function connectStream(options : ConnectStreamOptions) : StreamConnection {
+	const connection = new NotSupportedConnection()
+	const fail : StreamFail = createStreamFail(9098002, '当前平台不支持流式请求', connection.getId())
+	if (options.onError != null) {
+		options.onError(fail)
+	}
+	if (options.fail != null) {
+		options.fail(fail)
+	}
+	const reason : StreamCompleteReason = 'error'
+	const completeEvent = {
+		connectionId: connection.getId(),
+		reason: reason,
+		manuallyAborted: false,
+		statusCode: 0,
+		reconnectCount: 0,
+		lastEventId: ''
+	} as StreamCompleteEvent
+	if (options.onComplete != null) {
+		options.onComplete(completeEvent)
+	}
+	if (options.complete != null) {
+		options.complete(completeEvent)
+	}
+	return connection as StreamConnection
+}
+
+export function closeAllStreams() : void {
+	// 兜底平台没有活跃连接。
+}
+
+export function getStreamCapabilities() : StreamCapabilities {
+	return {
+		supported: false,
+		platform: NOT_SUPPORTED_PLATFORM,
+		protocols: [] as Array<string>,
+		methods: [] as Array<string>,
+		customHeaders: false,
+		requestBody: false,
+		reconnect: false,
+		responseStatus: false,
+		requiresCustomBase: false,
+		notes: '当前平台没有流式请求实现'
+	} as StreamCapabilities
+}
+
+export function notifyStreamAppState(state : StreamAppState) : void {
+	// 无活跃连接。
+}
+
+export function notifyStreamNetworkChange(isConnected : boolean, networkType ?: string) : void {
+	// 无活跃连接。
+}
+// 重导出全部公开类型，供 uni-app x 的强类型导入使用。
+export type {
+	StreamProtocol,
+	StreamMethod,
+	StreamConnectionState,
+	StreamCompleteReason,
+	StreamErrorCode,
+	StreamHeader,
+	StreamRemoteEndPolicy,
+	StreamRetryPolicyOptions,
+	StreamReconnectOptions,
+	StreamAppState,
+	StreamRecoverySource,
+	StreamRecoveryOptions,
+	StreamBatchOptions,
+	StreamTerminalSource,
+	StreamTerminalOptions,
+	StreamMetrics,
+	StreamEnvironmentEvent,
+	StreamOpenEvent,
+	StreamChunkEvent,
+	StreamMessage,
+	StreamTerminalEvent,
+	StreamRetryEvent,
+	StreamStateEvent,
+	StreamCompleteEvent,
+	StreamFail,
+	StreamCapabilities,
+	ConnectStreamOptions,
+	StreamConnection
+} from './interface.uts'

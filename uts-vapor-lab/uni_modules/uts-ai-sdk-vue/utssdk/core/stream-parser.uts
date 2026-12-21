@@ -1,17 +1,50 @@
 /**
- * SSE 流分帧器（平台无关纯逻辑，与 uts-ai-sdk 的实现同源）
+ * SSE 事件分帧器（平台无关纯逻辑，web / app-android 双端共用）
  *
- * 按行缓冲网络分片，抽取每个 SSE data 字段的负载；
- * event: / id: / retry: 及注释行忽略。
- * 注意：[DONE] 哨兵不在此处理，由上层 transport 过滤。
+ * 按 WHATWG SSE 规范把网络字节流分帧为「完整事件」：
+ * - 以空行（\n / \r\n）为一个事件的结束边界；
+ * - 字段行解析 event / data / id / retry，其余字段与冒号开头的注释行忽略；
+ * - 同一事件的多行 data 以 \n 连接（派发时规范语义）；
+ * - event 字段默认 'message'，派发后复位；
+ * - 流首字符为 BOM（U+FEFF）时忽略。
+ *
+ * 与规范的偏差（对自定义协议更友好，均不影响标准流）：
+ * - 派发条件放宽：事件不含 data 但携带 event/id/retry 时也派发（规范要求 data 非空才派发）；
+ * - id / retry 只取「本事件自带」的值，不做规范里的跨事件沿用（lastEventId）。
+ *
+ * 前身（0.1.0）为逐行 data 抽取器，不感知 event/id/retry 字段。
  */
-export class SseLineParser {
-    private buffer: string = ''
+export class SseEventFrame {
+    /** SSE event 字段，规范默认 'message' */
+    event: string = 'message'
+    /** SSE data 字段（同事件多行 data 以 \n 连接） */
+    data: string = ''
+    /** 本事件携带的 id 字段，未携带为 null */
+    id: string | null = null
+    /** 本事件携带的 retry 字段（毫秒），未携带为 null */
+    retry: number | null = null
+}
 
-    /** 输入一个网络分片，返回其中解析出的完整 data 负载列表 */
-    feed(chunk: string): Array<string> {
-        const out: Array<string> = new Array<string>()
-        this.buffer = this.buffer + chunk
+export class SseParser {
+    private buffer: string = ''
+    private pending: SseEventFrame | null = null
+    private sawFirstChunk: boolean = false
+
+    /** 输入一个网络分片，返回其中分帧出的完整事件（按到达顺序） */
+    feed(chunk: string): Array<SseEventFrame> {
+        const out: Array<SseEventFrame> = new Array<SseEventFrame>()
+        let piece = chunk
+        if (!this.sawFirstChunk) {
+            this.sawFirstChunk = true
+            if (piece.length > 0) {
+                // charCodeAt 返回可空 Number?（JS 越界返回 NaN 的语义），先判空再做比较
+                const first = piece.charCodeAt(0)
+                if (first != null && first == 0xFEFF) {
+                    piece = piece.substring(1)
+                }
+            }
+        }
+        this.buffer = this.buffer + piece
         let rest: string = this.buffer
         while (true) {
             const idx = rest.indexOf('\n')
@@ -26,12 +59,17 @@ export class SseLineParser {
         return out
     }
 
-    /** 流结束时调用：处理缓冲区中的残留行 */
-    flush(): Array<string> {
-        const out: Array<string> = new Array<string>()
+    /** 流结束时调用：处理缓冲区残留行 + 残留未派发事件（服务端未以空行收尾） */
+    flush(): Array<SseEventFrame> {
+        const out: Array<SseEventFrame> = new Array<SseEventFrame>()
         if (this.buffer.length > 0) {
             this.handleLine(this.stripCr(this.buffer), out)
             this.buffer = ''
+        }
+        if (this.pending != null) {
+            const last = this.pending as SseEventFrame
+            this.pending = null
+            out.push(last)
         }
         return out
     }
@@ -43,16 +81,91 @@ export class SseLineParser {
         return line
     }
 
-    private handleLine(line: string, out: Array<string>) {
+    private handleLine(line: string, out: Array<SseEventFrame>) {
+        // 空行 = 事件边界：派发已积累的事件
         if (line.length == 0) {
+            this.dispatchPending(out)
             return
         }
-        if (line.startsWith('data:')) {
-            let payload = line.substring(5)
-            if (payload.startsWith(' ')) {
-                payload = payload.substring(1)
-            }
-            out.push(payload)
+        // 冒号开头 = 注释行，忽略
+        if (line.startsWith(':')) {
+            return
         }
+        // 字段行：name[: value]（value 去掉紧跟冒号的单个空格）
+        let name = line
+        let value = ''
+        const colon = line.indexOf(':')
+        if (colon >= 0) {
+            name = line.substring(0, colon)
+            value = line.substring(colon + 1)
+            if (value.startsWith(' ')) {
+                value = value.substring(1)
+            }
+        }
+        if (name == 'event') {
+            const p = this.ensurePending()
+            p.event = value.length > 0 ? value : 'message'
+        } else if (name == 'data') {
+            const p = this.ensurePending()
+            p.data = p.data.length > 0 ? p.data + '\n' + value : value
+        } else if (name == 'id') {
+            const p = this.ensurePending()
+            p.id = value
+        } else if (name == 'retry') {
+            // 规范：仅全数字生效
+            if (this.isDigits(value)) {
+                const p = this.ensurePending()
+                p.retry = this.parseUint(value)
+            }
+        }
+        // 未知字段名忽略（规范）
+    }
+
+    private ensurePending(): SseEventFrame {
+        if (this.pending == null) {
+            this.pending = new SseEventFrame()
+        }
+        return this.pending as SseEventFrame
+    }
+
+    private dispatchPending(out: Array<SseEventFrame>) {
+        const p = this.pending
+        if (p == null) {
+            return
+        }
+        this.pending = null
+        // 纯注释/空字段积累不派发；含任一有效内容即派发（见类注释偏差说明）
+        if (p.data.length > 0 || p.event != 'message' || p.id != null || p.retry != null) {
+            out.push(p)
+        }
+    }
+
+    private isDigits(v: string): boolean {
+        if (v.length == 0) {
+            return false
+        }
+        for (let i = 0; i < v.length; i++) {
+            // charCodeAt 返回可空 Number?，显式判空（智能转换）后才能做 < / > 比较
+            const c = v.charCodeAt(i)
+            if (c == null) {
+                return false
+            }
+            if (c < 48 || c > 57) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private parseUint(v: string): number {
+        let n = 0
+        for (let i = 0; i < v.length; i++) {
+            const c = v.charCodeAt(i)
+            if (c == null) {
+                return 0
+            }
+            n = n * 10 + (c - 48)
+        }
+        return n
     }
 }

@@ -1,0 +1,236 @@
+/**
+ * lucis-sse iOS 平台入口（UTS 原生混编）。
+ *
+ * Swift 提供能力、UTS 调用 Swift：NativeSseTransport.swift 用
+ * URLSessionDataDelegate 实现流式，delegateQueue 使用 .main，回调天然在主线程，
+ * 本文件只做装配与类型转换。
+ *
+ * 接入提示：
+ * - iOS 需 macOS + Xcode，首次接入必须云端打包 / 制作自定义基座；
+ * - UTS ↔ Swift 的闭包回调、[UInt8] ↔ Array<number>、Map ↔ Dictionary
+ *   三个点在打自定义基座时需重点验证。
+ */
+
+import {
+  ConnectStreamOptions,
+  StreamConnection,
+  StreamCapabilities,
+  StreamAppState,
+  StreamHeader,
+  StreamMethod,
+  StreamProtocol
+} from "../interface.uts"
+import {
+  StreamEngine,
+  StreamPlatformServices,
+  StreamTransportSpec,
+  StreamTransportEvents,
+  StreamTransport,
+  StreamTransportFactory
+} from "../engine.uts"
+
+// 当前活跃连接注册表
+const active = new Map<string, StreamEngine>()
+
+let nextId = 0
+let networkListenerRegistered = false
+// 保存原生网络监听器引用，防止被释放。
+const networkMonitors: Array<any> = []
+
+function buildServices(): StreamPlatformServices {
+  const services = new StreamPlatformServices()
+  services.platformName = 'app-ios'
+  services.now = (): number => Date.now()
+  // setTimeout 在 iOS UTS 3.90+ 可用。
+  services.schedule = (delayMs: number, fn: () => void): number => setTimeout(fn, delayMs.toInt()) as number
+  services.cancel = (id: number): void => {
+    clearTimeout(id)
+  }
+  // 原生回调已在主线程（delegateQueue = .main），直接执行。
+  services.dispatch = (fn: () => void): void => {
+    fn()
+  }
+  services.parseHttpDateMs = (dateString: string): number => {
+    // 与其它平台一致使用 Date.parse 解析 IMF-fixdate；无法解析返回 -1，
+    // 引擎会回退到客户端指数退避。
+    const parsed = Date.parse(dateString)
+    return isNaN(parsed) ? -1 : parsed
+  }
+  services.onClosed = (connectionId: string): void => {
+    active.delete(connectionId)
+  }
+  return services
+}
+
+function buildTransportFactory(): StreamTransportFactory {
+  return (spec: StreamTransportSpec, events: StreamTransportEvents): StreamTransport => {
+    const native = new LucisSseNativeTransport()
+
+    const headerMap = new Map<string, string>()
+    const hn = spec.headers.length
+    for (let i = 0; i < hn; i++) {
+      headerMap.set(spec.headers[i].name, spec.headers[i].value)
+    }
+
+    native.start(
+      url = spec.url,
+      method = spec.method,
+      headerList = headerMap,
+      body = spec.bodyText,
+      connectTimeoutMs = spec.connectTimeoutMs.toDouble(),
+      open = (statusCode: Int, headersJson: string): void => {
+        const headers: Array<StreamHeader> = []
+        if (headersJson.length > 0) {
+          try {
+            const parsed: Array<UTSJSONObject> = JSON.parse(headersJson) as Array<UTSJSONObject>
+            const pn = parsed.length
+            for (let i = 0; i < pn; i++) {
+              const jo = parsed[i]
+              headers.push({ name: jo.getString('name') ?? '', value: jo.getString('value') ?? '' } as StreamHeader)
+            }
+          } catch (e) {
+            // 响应头解析失败时忽略
+          }
+        }
+        events.onOpen(Number.from(statusCode), headers)
+      },
+      bytes = (byteArray: Array<number>): void => {
+        const bn = byteArray.length
+        const u8 = new Uint8Array(bn)
+        for (let i = 0; i < bn; i++) {
+          u8[i] = byteArray[i]
+        }
+        events.onBytes(u8)
+      },
+      ended = (): void => {
+        events.onEnded()
+      },
+      error = (message: string): void => {
+        events.onError(9098003, message)
+      }
+    )
+
+    return new StreamTransport(() => {
+      native.cancel()
+    })
+  }
+}
+
+/**
+ * 建立流式连接。
+ *
+ * @UTSJS.keepAlive 保持 options 内全部回调持续存活：
+ * 流式连接的回调（onMessage/onStateChange 等）需在连接生命周期内多次触发，
+ * 默认策略下回调触发一次即被回收，会导致控制台报"回调函数已释放"。
+ */
+@UTSJS.keepAlive
+export function connectStream(options: ConnectStreamOptions): StreamConnection {
+  const id = 'lucis-sse-' + (nextId++).toString()
+  const engine = new StreamEngine(id, options, buildServices(), buildTransportFactory())
+  engine.start()
+  active.set(id, engine)
+  ensureNetworkListener()
+  return engine as StreamConnection
+}
+
+/**
+ * 测试：on 开头 + 单个 callback 参数，验证 uni-app Vue2 App 端回调能否持续触发。
+ */
+export function onStreamKeepAliveTest(callback: (msg: string) => void): void {
+  callback('msg-1')
+  callback('msg-2')
+  callback('msg-3')
+}
+
+/**
+ * 关闭当前插件创建的全部连接。
+ */
+export function closeAllStreams(): void {
+  active.forEach((engine: StreamEngine) => {
+    // UTS App 端接口可选参数会编译为必填，需显式传参。
+    engine.abort('')
+  })
+  active.clear()
+}
+
+/**
+ * 获取当前平台能力。
+ */
+export function getStreamCapabilities(): StreamCapabilities {
+  return {
+    supported: true,
+    platform: 'app-ios',
+    protocols: ['sse', 'line', 'jsonl', 'raw'] as Array<StreamProtocol>,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as Array<StreamMethod>,
+    customHeaders: true,
+    requestBody: true,
+    reconnect: true,
+    responseStatus: true,
+    requiresCustomBase: true,
+    notes: 'iOS 使用 URLSessionDataDelegate 原生流；需 macOS/Xcode 与自定义基座'
+  } as StreamCapabilities
+}
+
+/**
+ * 把 App.vue 的前后台生命周期通知给所有活跃流。
+ */
+export function notifyStreamAppState(state: StreamAppState): void {
+  active.forEach((engine: StreamEngine) => {
+    engine.onAppState(state)
+  })
+}
+
+/**
+ * 手动通知网络变化；iOS 端 uni.onNetworkStatusChange 可用时会自动调用。
+ */
+export function notifyStreamNetworkChange(isConnected: boolean, networkType?: string): void {
+  active.forEach((engine: StreamEngine) => {
+    engine.onNetworkChange(isConnected, networkType == null ? 'unknown' : networkType)
+  })
+}
+
+function ensureNetworkListener(): void {
+  if (networkListenerRegistered) {
+    return
+  }
+  networkListenerRegistered = true
+  // iOS 的 uni.onNetworkStatusChange 在 UTS 插件（DCloudUTSExtAPI）中不存在，
+  // 使用 NativeSseTransport.swift 中的 NWPathMonitor 原生监听。
+  const monitor = new LucisSseNetworkMonitor()
+  networkMonitors.push(monitor)
+  monitor.start(onChange = (isConnected: boolean, networkType: string): void => {
+    notifyStreamNetworkChange(isConnected, networkType)
+  })
+}
+
+// 重导出全部公开类型，供 uni-app x 的强类型导入使用。
+export type {
+  StreamProtocol,
+  StreamMethod,
+  StreamConnectionState,
+  StreamCompleteReason,
+  StreamErrorCode,
+  StreamHeader,
+  StreamRemoteEndPolicy,
+  StreamRetryPolicyOptions,
+  StreamReconnectOptions,
+  StreamAppState,
+  StreamRecoverySource,
+  StreamRecoveryOptions,
+  StreamBatchOptions,
+  StreamTerminalSource,
+  StreamTerminalOptions,
+  StreamMetrics,
+  StreamEnvironmentEvent,
+  StreamOpenEvent,
+  StreamChunkEvent,
+  StreamMessage,
+  StreamTerminalEvent,
+  StreamRetryEvent,
+  StreamStateEvent,
+  StreamCompleteEvent,
+  StreamFail,
+  StreamCapabilities,
+  ConnectStreamOptions,
+  StreamConnection
+} from "../interface.uts"

@@ -2,12 +2,12 @@
  * uts-ai-sdk-vue（@ai-sdk/vue + transport 版）的合约测试适配器
  *
  * 将本包的 useChat（@ai-sdk Chat + UniNativeChatTransport）
- * 适配为共享场景清单定义的 ChatScenarioHarness。
+ * 适配为本包 chat-scenarios.ts 定义的 ChatScenarioHarness。
  * bridge 注入 MockChatBridge，保证场景确定性（无真实网络）。
  */
 import { useChat } from '../composables/useChat'
 import { MockChatBridge } from './mock-bridge'
-import type { ChatScenarioHarness } from '@/tests/chat-scenarios'
+import type { ChatScenarioHarness } from './chat-scenarios'
 
 function partsText(m: any): string {
     const parts = m.parts

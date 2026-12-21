@@ -43,7 +43,7 @@
 </template>
 
 <script setup lang="uts">
-import { useChat } from '@/uni_modules/uts-ai-sdk-vue/composables/useChat'
+import { useChat } from '@/uni_modules/uts-ai-sdk-vue/composables'
 
 /**
  * 走真实网络链路（server/mock-stream-server.mjs，经 adb reverse 隧道）。

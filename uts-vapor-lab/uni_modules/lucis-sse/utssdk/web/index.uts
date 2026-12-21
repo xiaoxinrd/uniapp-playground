@@ -1,0 +1,284 @@
+/**
+ * lucis-sse Web(H5) 平台入口。
+ *
+ * 使用浏览器 fetch + ReadableStream 实现真实流式读取；本端编译为 JS，
+ * 因此可直接使用 fetch / Headers / AbortController 等 Web 全局。
+ * 无需自定义基座，但服务端必须配置 CORS 且代理不能缓冲响应。
+ */
+
+import {
+  ConnectStreamOptions,
+  StreamConnection,
+  StreamCapabilities,
+  StreamAppState,
+  StreamHeader,
+  StreamMethod,
+  StreamProtocol,
+  LucisJsonObject
+} from '../interface.uts'
+import {
+  StreamEngine,
+  StreamPlatformServices,
+  StreamTransportSpec,
+  StreamTransportEvents,
+  StreamTransport,
+  StreamTransportFactory
+} from '../engine.uts'
+
+// 当前活跃连接注册表
+const active = new Map<string, StreamEngine>()
+
+let nextId = 0
+let networkListenerRegistered = false
+
+/**
+ * 把 headers 动态对象（JS 普通对象）与 headerList 强类型数组合并，
+ * headerList 同名覆盖 headers。Web 端 headers 就是普通 JS 对象。
+ */
+function mergeHeaderList(headers: LucisJsonObject | null, list: Array<StreamHeader> | null): Array<StreamHeader> {
+  const merged: Array<StreamHeader> = []
+  if (headers != null) {
+    const keys = Object.keys(headers)
+    const kn = keys.length
+    for (let i = 0; i < kn; i++) {
+      const key = keys[i]
+      const value = (headers as any)[key]
+      if (value != null) {
+        merged.push({ name: key, value: String(value) } as StreamHeader)
+      }
+    }
+  }
+  if (list != null) {
+    const ln = list.length
+    for (let i = 0; i < ln; i++) {
+      const item = list[i]
+      // 同名覆盖
+      const lower = item.name.toLowerCase()
+      let j = 0
+      while (j < merged.length) {
+        if (merged[j].name.toLowerCase() === lower) {
+          merged.splice(j, 1)
+        } else {
+          j += 1
+        }
+      }
+      merged.push({ name: item.name, value: item.value } as StreamHeader)
+    }
+  }
+  return merged
+}
+
+function buildServices(): StreamPlatformServices {
+  const services = new StreamPlatformServices()
+  services.platformName = 'web'
+  services.now = (): number => Date.now()
+  services.schedule = (delayMs: number, fn: () => void): number => setTimeout(fn, delayMs) as number
+  services.cancel = (id: number): void => {
+    clearTimeout(id)
+  }
+  services.dispatch = (fn: () => void): void => {
+    fn()
+  }
+  services.parseHttpDateMs = (dateString: string): number => Date.parse(dateString)
+  services.onClosed = (connectionId: string): void => {
+    active.delete(connectionId)
+  }
+  return services
+}
+
+function buildTransportFactory(): StreamTransportFactory {
+  return (spec: StreamTransportSpec, events: StreamTransportEvents): StreamTransport => {
+    const headers = new Headers()
+    const hn = spec.headers.length
+    for (let i = 0; i < hn; i++) {
+      headers.append(spec.headers[i].name, spec.headers[i].value)
+    }
+    const controller = new AbortController()
+    const requestOptions = {
+      method: spec.method,
+      headers: headers,
+      signal: controller.signal
+    } as any
+    if (spec.bodyText.length > 0) {
+      requestOptions.body = spec.bodyText
+    }
+    let reader: any = null
+    let cancelled = false
+
+    fetch(spec.url, requestOptions)
+      .then((resp: any): void => {
+        if (cancelled) {
+          return
+        }
+        const responseHeaders: Array<StreamHeader> = []
+        resp.headers.forEach((value: string, key: string): void => {
+          responseHeaders.push({ name: key, value: value } as StreamHeader)
+        })
+        events.onOpen(resp.status as number, responseHeaders)
+        if (resp.body == null) {
+          events.onEnded()
+          return
+        }
+        reader = resp.body.getReader()
+        const pump = (): void => {
+          reader.read().then((result: any): void => {
+            if (cancelled) {
+              return
+            }
+            if (result.done) {
+              events.onEnded()
+              return
+            }
+            events.onBytes(result.value as Uint8Array)
+            pump()
+          }).catch((e: any): void => {
+            if (!cancelled) {
+              events.onError(9098003, String(e))
+            }
+          })
+        }
+        pump()
+      })
+      .catch((e: any): void => {
+        if (!cancelled) {
+          events.onError(9098003, String(e))
+        }
+      })
+
+    return new StreamTransport(() => {
+      cancelled = true
+      try {
+        if (reader != null) {
+          reader.cancel()
+        }
+      } catch (e) {
+        // 忽略取消异常
+      }
+      try {
+        controller.abort()
+      } catch (e) {
+        // 忽略取消异常
+      }
+    })
+  }
+}
+
+/**
+ * 建立流式连接。
+ */
+export function connectStream(options: ConnectStreamOptions): StreamConnection {
+  // 平台入口负责合并 headers / headerList，引擎只读取 headerList。
+  const mergedHeaders = mergeHeaderList(
+    options.headers == null ? null : options.headers,
+    options.headerList == null ? null : options.headerList
+  )
+  options.headerList = mergedHeaders
+
+  const id = 'lucis-sse-' + (nextId++).toString()
+  const engine = new StreamEngine(id, options, buildServices(), buildTransportFactory())
+  engine.start()
+  active.set(id, engine)
+  ensureNetworkListener()
+  return engine as StreamConnection
+}
+
+/**
+ * 测试：on 开头 + 单个 callback 参数，验证回调能否持续触发。
+ */
+export function onStreamKeepAliveTest(callback: (msg: string) => void): void {
+  callback('msg-1')
+  callback('msg-2')
+  callback('msg-3')
+}
+
+/**
+ * 关闭当前插件创建的全部连接。
+ */
+export function closeAllStreams(): void {
+  active.forEach((engine: StreamEngine) => {
+    engine.abort('')
+  })
+  active.clear()
+}
+
+/**
+ * 获取当前平台能力。
+ */
+export function getStreamCapabilities(): StreamCapabilities {
+  return {
+    supported: true,
+    platform: 'web',
+    protocols: ['sse', 'line', 'jsonl', 'raw'] as Array<StreamProtocol>,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as Array<StreamMethod>,
+    customHeaders: true,
+    requestBody: true,
+    reconnect: true,
+    responseStatus: true,
+    requiresCustomBase: false,
+    notes: 'Web 使用 fetch 流；需服务端配置 CORS，代理不能缓冲流'
+  } as StreamCapabilities
+}
+
+/**
+ * 把 App.vue 的前后台生命周期通知给所有活跃流。
+ */
+export function notifyStreamAppState(state: StreamAppState): void {
+  active.forEach((engine: StreamEngine) => {
+    engine.onAppState(state)
+  })
+}
+
+/**
+ * 手动通知网络变化；Web 端 uni.onNetworkStatusChange 可用时会自动调用。
+ */
+export function notifyStreamNetworkChange(isConnected: boolean, networkType?: string): void {
+  active.forEach((engine: StreamEngine) => {
+    engine.onNetworkChange(isConnected, networkType == null ? 'unknown' : networkType)
+  })
+}
+
+function ensureNetworkListener(): void {
+  if (networkListenerRegistered) {
+    return
+  }
+  networkListenerRegistered = true
+  try {
+    uni.onNetworkStatusChange((res: any): void => {
+      notifyStreamNetworkChange(res.isConnected, res.networkType)
+    })
+  } catch (e) {
+    // 该平台不支持网络监听时忽略
+  }
+}
+
+// 重导出全部公开类型，供 uni-app x 的强类型导入使用。
+export type {
+  StreamProtocol,
+  StreamMethod,
+  StreamConnectionState,
+  StreamCompleteReason,
+  StreamErrorCode,
+  StreamHeader,
+  StreamRemoteEndPolicy,
+  StreamRetryPolicyOptions,
+  StreamReconnectOptions,
+  StreamAppState,
+  StreamRecoverySource,
+  StreamRecoveryOptions,
+  StreamBatchOptions,
+  StreamTerminalSource,
+  StreamTerminalOptions,
+  StreamMetrics,
+  StreamEnvironmentEvent,
+  StreamOpenEvent,
+  StreamChunkEvent,
+  StreamMessage,
+  StreamTerminalEvent,
+  StreamRetryEvent,
+  StreamStateEvent,
+  StreamCompleteEvent,
+  StreamFail,
+  StreamCapabilities,
+  ConnectStreamOptions,
+  StreamConnection
+} from '../interface.uts'

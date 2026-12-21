@@ -7,21 +7,21 @@
             }
         },
         {
-            "path": "pages/chat/chat",
-            "style": {
-                "navigationBarTitleText": "AI 对话测试（uts-ai-sdk）"
-            }
-        },
-        {
             "path": "pages/chat2/chat2",
             "style": {
                 "navigationBarTitleText": "AI 对话测试（@ai-sdk/vue）"
             }
         },
         {
+            "path": "pages/chat3/chat3",
+            "style": {
+                "navigationBarTitleText": "AI 对话测试（真实 LLM · OpenAI 兼容协议）"
+            }
+        },
+        {
             "path": "pages/tests/plugin-tests",
             "style": {
-                "navigationBarTitleText": "双包合约测试"
+                "navigationBarTitleText": "插件合约测试"
             }
         }
     ],

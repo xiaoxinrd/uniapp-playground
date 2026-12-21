@@ -1,57 +1,22 @@
 /**
  * web(H5) 平台实现：fetch + ReadableStream 消费 SSE，回调式桥 API。
  * 本文件仅编译到 web 平台，可安全使用浏览器 API 与宽松断言。
+ * 协议无关：分帧由 SseParser 完成（规范级，含 event/id/retry）。
+ *
+ * 事件投递与 app-android 保持同构（队列 + pollEvents 拉取，见 interface.uts）：
+ * runStream 把事件帧写入内存队列，js 侧轮询拉取；web 无跨语言边界，不发通知。
  */
-import { ChatStreamListener, STREAM_EVENT_PAYLOAD, STREAM_EVENT_DONE, STREAM_EVENT_ERROR, StartChatStream, StopChatStream } from '../interface.uts'
-import { SseLineParser } from '../core/stream-parser.uts'
+import { ChatStreamListener, StartChatStream, StopChatStream, PollBridgeEvents } from '../interface.uts'
+import { SseParser } from '../core/stream-parser.uts'
+import { payloadEvent, doneEvent, errorEvent } from '../core/bridge-event.uts'
 import { ERR_HTTP_STATUS, ERR_NETWORK } from '../unierror.uts'
-
-/** JSON 字符串转义（事件对象构造用，行为跨目标一致） */
-function jsonEscape(s: string): string {
-    let out = ''
-    for (let i = 0; i < s.length; i++) {
-        const c = s.charAt(i)
-        if (c == '"') {
-            out = out + '\\"'
-        } else if (c == '\\') {
-            out = out + '\\\\'
-        } else if (c == '\n') {
-            out = out + '\\n'
-        } else if (c == '\r') {
-            out = out + '\\r'
-        } else if (c == '\t') {
-            out = out + '\\t'
-        } else {
-            out = out + c
-        }
-    }
-    return out
-}
-
-function payloadEvent(payload: string): UTSJSONObject {
-    const ev = JSON.parseObject('{"type":"' + STREAM_EVENT_PAYLOAD + '","payload":"' + jsonEscape(payload) + '"}')
-    if (ev != null) {
-        return ev
-    }
-    return JSON.parseObject('{"type":"payload","payload":""}') as UTSJSONObject
-}
-
-function doneEvent(): UTSJSONObject {
-    return JSON.parseObject('{"type":"' + STREAM_EVENT_DONE + '"}') as UTSJSONObject
-}
-
-function errorEvent(code: number, message: string): UTSJSONObject {
-    const ev = JSON.parseObject('{"type":"' + STREAM_EVENT_ERROR + '","code":' + code.toString() + ',"message":"' + jsonEscape(message) + '"}')
-    if (ev != null) {
-        return ev
-    }
-    return JSON.parseObject('{"type":"error","code":0,"message":"unknown"}') as UTSJSONObject
-}
 
 class WebStreamEntry {
     controller: AbortController
-    parser: SseLineParser = new SseLineParser()
+    parser: SseParser = new SseParser()
     stopped: boolean = false
+    /** 积压的桥事件（runStream 生产、js 轮询消费） */
+    events: Array<UTSJSONObject> = new Array<UTSJSONObject>()
 
     constructor(controller: AbortController) {
         this.controller = controller
@@ -61,7 +26,7 @@ class WebStreamEntry {
 let streamSeq: number = 0
 const entries: any = {}
 
-async function runStream(id: string, entry: WebStreamEntry, api: string, extraHeaders: UTSJSONObject | null, body: string, listener: ChatStreamListener): Promise<void> {
+async function runStream(entry: WebStreamEntry, api: string, extraHeaders: UTSJSONObject | null, body: string): Promise<void> {
     try {
         const ctrl = entry.controller
         const headers: any = {
@@ -73,21 +38,23 @@ async function runStream(id: string, entry: WebStreamEntry, api: string, extraHe
                 headers[k] = v == null ? '' : v.toString()
             })
         }
-        const resp = await fetch(api, {
+        // 显式 any：UTS web 的 fetch 类型声明含 null，按本文件宽松风格处理（实际浏览器实现不返回 null）
+        const resp: any = await fetch(api, {
             method: 'POST',
             headers: headers,
             body: body,
             signal: ctrl.signal
         } as any)
         if (!resp.ok) {
-            listener(errorEvent(ERR_HTTP_STATUS, 'HTTP 状态码异常：' + resp.status.toString()))
+            entry.events.push(errorEvent(ERR_HTTP_STATUS, 'HTTP 状态码异常：' + resp.status.toString()))
             return
         }
         const stream = resp.body
         if (stream == null) {
-            listener(errorEvent(ERR_HTTP_STATUS, '响应缺少内容流'))
+            entry.events.push(errorEvent(ERR_HTTP_STATUS, '响应缺少内容流'))
             return
         }
+        const parser = entry.parser
         const reader = stream.getReader()
         const decoder = new TextDecoder('utf-8')
         while (true) {
@@ -99,49 +66,48 @@ async function runStream(id: string, entry: WebStreamEntry, api: string, extraHe
             if (value == null) {
                 break
             }
-            const payloads = entry.parser.feed(decoder.decode(value))
-            for (let i = 0; i < payloads.length; i++) {
-                listener(payloadEvent(payloads[i]))
+            const frames = parser.feed(decoder.decode(value))
+            for (let i = 0; i < frames.length; i++) {
+                entry.events.push(payloadEvent(frames[i]))
             }
         }
-        const rest = entry.parser.flush()
+        const rest = parser.flush()
         for (let i = 0; i < rest.length; i++) {
-            listener(payloadEvent(rest[i]))
+            entry.events.push(payloadEvent(rest[i]))
         }
-        listener(doneEvent())
+        entry.events.push(doneEvent())
     } catch (e) {
         if (entry.stopped) {
-            listener(doneEvent())
+            entry.events.push(doneEvent())
         } else {
             const message = e instanceof Error ? e.message : '' + e
-            listener(errorEvent(ERR_NETWORK, '网络请求失败：' + message))
+            entry.events.push(errorEvent(ERR_NETWORK, '网络请求失败：' + message))
         }
     }
 }
 
-export const startChatStream: StartChatStream = function (options: UTSJSONObject, listener: ChatStreamListener): string {
+export const startChatStream: StartChatStream = function (api: string, headersJson: string | null, body: string, listener: ChatStreamListener): string {
     streamSeq++
     const id = 'web-' + streamSeq.toString()
-    const api = options.getString('api')
-    if (api == null) {
-        listener(errorEvent(ERR_NETWORK, 'options.api 缺失'))
+    if (api.length == 0) {
+        listener(errorEvent(ERR_NETWORK, 'api 参数缺失'))
+        return id
+    }
+    if (body.length == 0) {
+        listener(errorEvent(ERR_NETWORK, 'body 参数缺失'))
         return id
     }
     const ctrl = new AbortController()
     const entry = new WebStreamEntry(ctrl)
     entries[id] = entry
-    const body = options.getString('body')
-    if (body == null) {
-        listener(errorEvent(ERR_NETWORK, 'options.body 缺失'))
-        return id
-    }
-    const extraHeaders = options.getJSON('headers')
-    doRun(id, entry, api, extraHeaders, body, listener)
+    // headers 经 JSON 字符串跨边界（js→UTS 无桥接层，对象参数会丢失 UTSJSONObject 方法）
+    const extraHeaders = headersJson != null ? JSON.parseObject(headersJson) : null
+    doRun(entry, api, extraHeaders, body)
     return id
 }
 
-function doRun(id: string, entry: WebStreamEntry, api: string, extraHeaders: UTSJSONObject | null, body: string, listener: ChatStreamListener): void {
-    runStream(id, entry, api, extraHeaders, body, listener)
+function doRun(entry: WebStreamEntry, api: string, extraHeaders: UTSJSONObject | null, body: string): void {
+    runStream(entry, api, extraHeaders, body)
 }
 
 export const stopChatStream: StopChatStream = function (streamId: string): void {
@@ -151,4 +117,22 @@ export const stopChatStream: StopChatStream = function (streamId: string): void 
         entry.controller.abort()
         delete entries[streamId]
     }
+}
+
+export const pollBridgeEvents: PollBridgeEvents = function (streamId: string): string {
+    const entry = entries[streamId] as WebStreamEntry | null
+    if (entry == null) {
+        return ''
+    }
+    let out = ''
+    const events = entry.events
+    for (let i = 0; i < events.length; i++) {
+        if (i > 0) {
+            out = out + ','
+        }
+        out = out + JSON.stringify(events[i])
+    }
+    // 整体重置队列（避免依赖 Array.clear 的平台实现差异）
+    entry.events = new Array<UTSJSONObject>()
+    return '{"events":[' + out + ']}'
 }

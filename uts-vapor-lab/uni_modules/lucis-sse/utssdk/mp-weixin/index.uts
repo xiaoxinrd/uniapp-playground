@@ -1,0 +1,283 @@
+/**
+ * lucis-sse 微信小程序平台入口。
+ *
+ * 使用 uni.request({ enableChunked: true }) + RequestTask.onChunkReceived
+ * 实现真实分块流式读取，不等待完整响应后再伪装流式。
+ *
+ * 注意：
+ * - 必须定义 success（空实现即可），否则分块事件不触发；
+ * - 基础库需 ≥ 2.20.1；
+ * - 必须把接口域名配置为微信公众平台的 HTTPS 合法请求域名；
+ * - abort() 在 enableChunked 下可能无效，引擎会按连接自然结束兜底。
+ */
+
+import {
+  ConnectStreamOptions,
+  StreamConnection,
+  StreamCapabilities,
+  StreamAppState,
+  StreamHeader,
+  StreamMethod,
+  StreamProtocol,
+  LucisJsonObject
+} from '../interface.uts'
+import {
+  StreamEngine,
+  StreamPlatformServices,
+  StreamTransportSpec,
+  StreamTransportEvents,
+  StreamTransport,
+  StreamTransportFactory
+} from '../engine.uts'
+
+// 当前活跃连接注册表
+const active = new Map<string, StreamEngine>()
+
+let nextId = 0
+let networkListenerRegistered = false
+
+/**
+ * 把 headers 动态对象（普通 JS 对象）与 headerList 强类型数组合并，
+ * headerList 同名覆盖 headers。
+ */
+function mergeHeaderList(headers: LucisJsonObject | null, list: Array<StreamHeader> | null): Array<StreamHeader> {
+  const merged: Array<StreamHeader> = []
+  if (headers != null) {
+    const keys = Object.keys(headers)
+    const kn = keys.length
+    for (let i = 0; i < kn; i++) {
+      const key = keys[i]
+      const value = (headers as any)[key]
+      if (value != null) {
+        merged.push({ name: key, value: String(value) } as StreamHeader)
+      }
+    }
+  }
+  if (list != null) {
+    const ln = list.length
+    for (let i = 0; i < ln; i++) {
+      const item = list[i]
+      const lower = item.name.toLowerCase()
+      let j = 0
+      while (j < merged.length) {
+        if (merged[j].name.toLowerCase() === lower) {
+          merged.splice(j, 1)
+        } else {
+          j += 1
+        }
+      }
+      merged.push({ name: item.name, value: item.value } as StreamHeader)
+    }
+  }
+  return merged
+}
+
+/**
+ * 把强类型请求头转成 uni.request 需要的普通对象。
+ */
+function toHeaderObject(headers: Array<StreamHeader>): any {
+  const header = {} as any
+  const n = headers.length
+  for (let i = 0; i < n; i++) {
+    header[headers[i].name] = headers[i].value
+  }
+  return header
+}
+
+function buildServices(): StreamPlatformServices {
+  const services = new StreamPlatformServices()
+  services.platformName = 'mp-weixin'
+  services.now = (): number => Date.now()
+  services.schedule = (delayMs: number, fn: () => void): number => setTimeout(fn, delayMs) as number
+  services.cancel = (id: number): void => {
+    clearTimeout(id)
+  }
+  services.dispatch = (fn: () => void): void => {
+    fn()
+  }
+  services.parseHttpDateMs = (dateString: string): number => Date.parse(dateString)
+  services.onClosed = (connectionId: string): void => {
+    active.delete(connectionId)
+  }
+  return services
+}
+
+function buildTransportFactory(): StreamTransportFactory {
+  return (spec: StreamTransportSpec, events: StreamTransportEvents): StreamTransport => {
+    const options = {
+      url: spec.url,
+      method: spec.method,
+      header: toHeaderObject(spec.headers),
+      enableChunked: true,
+      responseType: 'arraybuffer',
+      // GET 时 data 会被当作 query 参数，因此只在有请求体时传入。
+      success: (res: any): void => {
+        events.onEnded()
+      },
+      fail: (err: any): void => {
+        const message = err == null || err.errMsg == null ? 'request failed' : String(err.errMsg)
+        events.onError(9098003, message)
+      }
+    } as any
+    if (spec.bodyText.length > 0) {
+      options.data = spec.bodyText
+    }
+
+    const task: any = uni.request(options)
+
+    if (task == null) {
+      events.onError(9098003, 'uni.request 未返回 RequestTask')
+      return {
+        abort: (): void => {}
+      } as StreamTransport
+    }
+
+    task.onHeadersReceived((res: any): void => {
+      const statusCode: number = res == null || res.statusCode == null ? 0 : res.statusCode
+      const headerObj: any = res == null || res.header == null ? {} : res.header
+      const headers: Array<StreamHeader> = []
+      const keys = Object.keys(headerObj)
+      const kn = keys.length
+      for (let i = 0; i < kn; i++) {
+        headers.push({ name: keys[i], value: String(headerObj[keys[i]]) } as StreamHeader)
+      }
+      events.onOpen(statusCode, headers)
+    })
+
+    task.onChunkReceived((res: any): void => {
+      if (res != null && res.data != null) {
+        events.onBytes(new Uint8Array(res.data))
+      }
+    })
+
+    return new StreamTransport(() => {
+      try {
+        if (task != null) {
+          task.abort()
+        }
+      } catch (e) {
+        // enableChunked 下 abort 可能失效，忽略
+      }
+    })
+  }
+}
+
+/**
+ * 建立流式连接。
+ */
+export function connectStream(options: ConnectStreamOptions): StreamConnection {
+  // 平台入口负责合并 headers / headerList，引擎只读取 headerList。
+  const mergedHeaders = mergeHeaderList(
+    options.headers == null ? null : options.headers,
+    options.headerList == null ? null : options.headerList
+  )
+  options.headerList = mergedHeaders
+
+  const id = 'lucis-sse-' + (nextId++).toString()
+  const engine = new StreamEngine(id, options, buildServices(), buildTransportFactory())
+  engine.start()
+  active.set(id, engine)
+  ensureNetworkListener()
+  return engine as StreamConnection
+}
+
+/**
+ * 测试：on 开头 + 单个 callback 参数，验证回调能否持续触发。
+ */
+export function onStreamKeepAliveTest(callback: (msg: string) => void): void {
+  callback('msg-1')
+  callback('msg-2')
+  callback('msg-3')
+}
+
+/**
+ * 关闭当前插件创建的全部连接。
+ */
+export function closeAllStreams(): void {
+  active.forEach((engine: StreamEngine) => {
+    engine.abort('')
+  })
+  active.clear()
+}
+
+/**
+ * 获取当前平台能力。
+ */
+export function getStreamCapabilities(): StreamCapabilities {
+  return {
+    supported: true,
+    platform: 'mp-weixin',
+    protocols: ['sse', 'line', 'jsonl', 'raw'] as Array<StreamProtocol>,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as Array<StreamMethod>,
+    customHeaders: true,
+    requestBody: true,
+    reconnect: true,
+    responseStatus: true,
+    requiresCustomBase: false,
+    notes: '微信小程序需配置 HTTPS 合法请求域名，基础库 ≥ 2.20.1'
+  } as StreamCapabilities
+}
+
+/**
+ * 把 App.vue 的前后台生命周期通知给所有活跃流。
+ */
+export function notifyStreamAppState(state: StreamAppState): void {
+  active.forEach((engine: StreamEngine) => {
+    engine.onAppState(state)
+  })
+}
+
+/**
+ * 手动通知网络变化；微信端 uni.onNetworkStatusChange 可用时会自动调用。
+ */
+export function notifyStreamNetworkChange(isConnected: boolean, networkType?: string): void {
+  active.forEach((engine: StreamEngine) => {
+    engine.onNetworkChange(isConnected, networkType == null ? 'unknown' : networkType)
+  })
+}
+
+function ensureNetworkListener(): void {
+  if (networkListenerRegistered) {
+    return
+  }
+  networkListenerRegistered = true
+  try {
+    uni.onNetworkStatusChange((res: any): void => {
+      notifyStreamNetworkChange(res.isConnected, res.networkType)
+    })
+  } catch (e) {
+    // 该平台不支持网络监听时忽略
+  }
+}
+
+// 重导出全部公开类型，供 uni-app x 的强类型导入使用。
+export type {
+  StreamProtocol,
+  StreamMethod,
+  StreamConnectionState,
+  StreamCompleteReason,
+  StreamErrorCode,
+  StreamHeader,
+  StreamRemoteEndPolicy,
+  StreamRetryPolicyOptions,
+  StreamReconnectOptions,
+  StreamAppState,
+  StreamRecoverySource,
+  StreamRecoveryOptions,
+  StreamBatchOptions,
+  StreamTerminalSource,
+  StreamTerminalOptions,
+  StreamMetrics,
+  StreamEnvironmentEvent,
+  StreamOpenEvent,
+  StreamChunkEvent,
+  StreamMessage,
+  StreamTerminalEvent,
+  StreamRetryEvent,
+  StreamStateEvent,
+  StreamCompleteEvent,
+  StreamFail,
+  StreamCapabilities,
+  ConnectStreamOptions,
+  StreamConnection
+} from '../interface.uts'

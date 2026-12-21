@@ -1,0 +1,15 @@
+import { StreamErrorCode, StreamFail, LucisJsonObject } from './interface.uts'
+
+/**
+ * 便捷创建统一失败对象。
+ * 使用对象字面量 + as 强转（与 lucis-pdf-export 的 createFail 同款），
+ * 避免在 iOS 上通过 class implements IUniError 导致的协议符合问题。
+ */
+export function createStreamFail(code: StreamErrorCode, message: string, connectionId: string, details: LucisJsonObject | null = null): StreamFail {
+  return {
+    errCode: code,
+    errMsg: message,
+    connectionId: connectionId,
+    details: details
+  } as StreamFail
+}

@@ -1,0 +1,1683 @@
+/**
+ * lucis-sse 跨端流式请求引擎。
+ *
+ * 本文件只使用跨平台 UTS 子集（string / Array / Map / Math / JSON），
+ * 不依赖任何平台 API、计时器或时钟；计时、线程、网络 I/O 全部通过
+ * 注入的 StreamPlatformServices 与 StreamTransportFactory 由平台层提供。
+ *
+ * 职责：
+ * - 参数归一化与校验（错误码 9098001）
+ * - 状态机 idle→connecting→open→reconnect-wait→closed
+ * - SSE / Line / JSONL / Raw 增量帧解析
+ * - UTF-8 增量解码（utf8.uts）与缓冲 / 消息大小保护
+ * - 超时（连接 / 空闲 / 总时长）
+ * - 重连：指数退避、抖动、SSE retry、HTTP Retry-After、状态码覆盖、累计预算、远端结束策略
+ * - 网络 / 前后台恢复
+ * - 高频回调批处理、业务终止帧
+ * - 指标快照与脱敏诊断
+ */
+
+import {
+  ConnectStreamOptions,
+  StreamHeader,
+  StreamProtocol,
+  StreamMethod,
+  StreamConnectionState,
+  StreamCompleteReason,
+  StreamErrorCode,
+  StreamMetrics,
+  StreamOpenEvent,
+  StreamChunkEvent,
+  StreamMessage,
+  StreamTerminalEvent,
+  StreamRetryEvent,
+  StreamStateEvent,
+  StreamCompleteEvent,
+  StreamEnvironmentEvent,
+  StreamConnection,
+  StreamFail,
+  StreamReconnectOptions,
+  StreamRecoveryOptions,
+  StreamBatchOptions,
+  StreamTerminalOptions,
+  StreamRecoverySource,
+  StreamRemoteEndPolicy,
+  StreamAppState,
+  StreamRetryPolicyOptions
+} from './interface.uts'
+import { createStreamFail } from './unierror.uts'
+import { Utf8Decoder } from './utf8.uts'
+
+/**
+ * 平台注入的服务：时钟、主线程调度、计时器、HTTP 日期解析。
+ * 约定：schedule 与 dispatch 都在主线程触发。
+ */
+export class StreamPlatformServices {
+  platformName: string
+  now: () => number
+  schedule: (delayMs: number, fn: () => void) => number
+  cancel: (id: number) => void
+  dispatch: (fn: () => void) => void
+  parseHttpDateMs: (dateString: string) => number
+  onClosed: (connectionId: string) => void
+
+  constructor() {
+    this.platformName = ''
+    this.now = () => 0
+    this.schedule = (delayMs: number, fn: () => void): number => 0
+    this.cancel = (id: number): void => {}
+    this.dispatch = (fn: () => void): void => {}
+    this.parseHttpDateMs = (dateString: string): number => -1
+    this.onClosed = (connectionId: string): void => {}
+  }
+}
+
+/**
+ * 传给平台传输层的请求描述。
+ */
+export type StreamTransportSpec = {
+  url: string
+  method: StreamMethod
+  headers: Array<StreamHeader>
+  bodyText: string
+  connectTimeoutMs: number
+  lastEventId: string
+}
+
+/**
+ * 平台传输层向引擎上报的事件。约定：平台调用这些回调前必须切回主线程。
+ */
+export class StreamTransportEvents {
+  onOpen: (statusCode: number, headers: Array<StreamHeader>) => void
+  onBytes: (bytes: Uint8Array) => void
+  onEnded: () => void
+  onError: (code: StreamErrorCode, message: string) => void
+
+  constructor() {
+    this.onOpen = (statusCode: number, headers: Array<StreamHeader>): void => {}
+    this.onBytes = (bytes: Uint8Array): void => {}
+    this.onEnded = (): void => {}
+    this.onError = (code: StreamErrorCode, message: string): void => {}
+  }
+}
+
+/**
+ * 平台传输控制对象。
+ */
+export class StreamTransport {
+  private abortFn: () => void
+
+  constructor(abortFn: () => void) {
+    this.abortFn = abortFn
+  }
+
+  abort(): void {
+    this.abortFn()
+  }
+}
+
+/**
+ * 平台传输工厂：负责发起真实 HTTP 流式请求。
+ */
+export type StreamTransportFactory = (spec: StreamTransportSpec, events: StreamTransportEvents) => StreamTransport
+
+const STATE_IDLE: StreamConnectionState = 'idle'
+const STATE_CONNECTING: StreamConnectionState = 'connecting'
+const STATE_OPEN: StreamConnectionState = 'open'
+const STATE_RECONNECT_WAIT: StreamConnectionState = 'reconnect-wait'
+const STATE_CLOSED: StreamConnectionState = 'closed'
+
+/**
+ * 归一化后的重连配置。interface.uts 中的 StreamReconnectOptions 字段均为可选，
+ * 在 UTS App（Kotlin/Swift）编译端会被推断为 Boolean?/Number? 导致访问报错；
+ * 引擎内部统一使用本非可选类型承接默认值后的结果。
+ */
+type ResolvedReconnect = {
+  enabled: boolean
+  maxAttempts: number
+  initialDelayMs: number
+  maxDelayMs: number
+  multiplier: number
+  jitterRatio: number
+  useServerRetry: boolean
+  policy: StreamRetryPolicyOptions | null
+}
+
+/**
+ * 归一化后的网络与前后台恢复配置。
+ */
+type ResolvedRecovery = {
+  reconnectOnNetworkRestored: boolean
+  reconnectOnForeground: boolean
+  foregroundMinBackgroundMs: number
+  deferRetryWhileOffline: boolean
+  deferRetryWhileBackground: boolean
+}
+
+/**
+ * 归一化后的批处理配置。
+ */
+type ResolvedBatch = {
+  enabled: boolean
+  intervalMs: number
+  maxItems: number
+}
+
+/**
+ * 归一化后的业务终止帧配置。
+ */
+type ResolvedTerminal = {
+  enabled: boolean
+  dataEquals: Array<string>
+  eventEquals: Array<string>
+  trimData: boolean
+  deliverMessage: boolean
+}
+
+/**
+ * 流式连接引擎。同时实现 StreamConnection 控制接口。
+ */
+export class StreamEngine implements StreamConnection {
+  private options: ConnectStreamOptions
+  private services: StreamPlatformServices
+  private factory: StreamTransportFactory
+  private id: string
+
+  // 归一化后的请求配置
+  private streamProtocol: StreamProtocol
+  private method: StreamMethod
+  private headers: Array<StreamHeader>
+  private bodyText: string
+  private connectTimeoutMs: number = 30000
+  private idleTimeoutMs: number = 0
+  private totalTimeoutMs: number = 0
+  private maxBufferBytes: number = 1048576
+  private maxMessageBytes: number = 524288
+  private reconnectOptions: ResolvedReconnect
+  private recovery: ResolvedRecovery
+  private batch: ResolvedBatch
+  private terminal: ResolvedTerminal
+  private initialLastEventId: string
+
+  // 解析状态
+  private decoder: Utf8Decoder
+  private lineBuffer: string
+  private sseData: string
+  private sseEvent: string
+  private sseId: string
+  private serverRetryMs: number = -1
+  private firstTextSeen: boolean
+
+  // 连接状态
+  private state: StreamConnectionState
+  private completed: boolean
+  private aborted: boolean
+  private hasStartedOnce: boolean
+  private reconnected: boolean
+  private receivedFirstMessage: boolean
+  private retryPeriodStartAt: number = 0
+  private lastStatusCode: number = 0
+  private lastOpenHeaders: Array<StreamHeader>
+  private transport: StreamTransport | null
+
+  // 指标与时间
+  private createdAtMs: number = 0
+  private openedAtMs: number = 0
+  private firstByteAtMs: number = 0
+  private completedAtMs: number = 0
+  private receivedBytes: number = 0
+  private chunkCount: number = 0
+  private messageCount: number = 0
+  private errorCount: number = 0
+  private reconnectCount: number = 0
+  private retryAfterCount: number = 0
+  private retryDelayMsTotal: number = 0
+  private retryBudgetExhaustedCount: number = 0
+  private terminalMatchCount: number = 0
+  private batchFlushCount: number = 0
+  private networkChangeCount: number = 0
+  private foregroundRecoveryCount: number = 0
+  private lastEventId: string = ''
+
+  // 计时器句柄（-1 表示未排定）
+  private connectTimer: number = -1
+  private idleTimer: number = -1
+  private totalTimer: number = -1
+  private reconnectTimer: number = -1
+  private batchTimer: number = -1
+
+  // 批处理队列
+  private chunkBatch: Array<StreamChunkEvent>
+  private messageBatch: Array<StreamMessage>
+
+  // 环境
+  private appState: StreamAppState
+  private isConnected: boolean
+  private networkType: string
+  private backgroundEnteredAt: number = 0
+  private reconnectPending: boolean
+
+  // 诊断生命周期事件（脱敏）
+  private lifeEvents: Array<string>
+
+  // ---------------------------------------------------------------- 构造期静态工具
+  // 说明：这些方法必须是 static（而非实例方法/模块级函数）。
+  // iOS 上 UTS 会为模块级函数生成类私有方法并在 init 中通过 self.xxx() 调用，
+  // 而 Swift 禁止在 super.init() 之前调用实例方法。static 方法通过类型名调用，
+  // 不依赖 self，因此可以在 init 中安全使用。
+
+  /**
+   * 构建合并后的请求头列表（同名时 headerList 覆盖 headers）。
+   */
+  static buildHeaderList(options: ConnectStreamOptions): Array<StreamHeader> {
+    const merged: Array<StreamHeader> = []
+    // 兼容 headers 动态对象（平台入口已把 UTSJSONObject 合并进 headerList）
+    const list = options.headerList
+    if (list != null) {
+      const n = list.length
+      for (let i = 0; i < n; i++) {
+        const item = list[i]
+        StreamEngine.removeHeader(merged, item.name)
+        merged.push({ name: item.name, value: item.value } as StreamHeader)
+      }
+    }
+    return merged
+  }
+
+  /**
+   * 构建请求体文本。
+   */
+  static buildBodyText(options: ConnectStreamOptions): string {
+    if (options.bodyText != null) {
+      return options.bodyText
+    }
+    if (options.jsonBody != null) {
+      const serialized = JSON.stringify(options.jsonBody)
+      return serialized == null ? '' : serialized
+    }
+    return ''
+  }
+
+  /**
+   * 从列表中移除指定名称的请求头（不区分大小写）。
+   */
+  static removeHeader(list: Array<StreamHeader>, name: string): void {
+    const lower = name.toLowerCase()
+    let i = 0
+    while (i < list.length) {
+      if (list[i].name.toLowerCase() === lower) {
+        list.splice(i, 1)
+      } else {
+        i += 1
+      }
+    }
+  }
+
+  /**
+   * 数值工具：限定为正数（<=0 时回退）。
+   */
+  static clampPositive(value: number, fallback: number): number {
+    if (value == null || isNaN(value) || value <= 0) {
+      return fallback
+    }
+    return value
+  }
+
+  /**
+   * 数值工具：限定为非负数（<0 时回退）。
+   */
+  static clampNonNegative(value: number, fallback: number): number {
+    if (value == null || isNaN(value) || value < 0) {
+      return fallback
+    }
+    return value
+  }
+
+  /**
+   * 数值工具：限定最小值为 min。
+   */
+  static clampMin(value: number, min: number, fallback: number): number {
+    if (value == null || isNaN(value)) {
+      return fallback
+    }
+    return value < min ? min : value
+  }
+
+  /**
+   * 数值工具：限定到 [0,1] 区间。
+   */
+  static clampRange01(value: number, fallback: number): number {
+    if (value == null || isNaN(value) || value < 0) {
+      return fallback
+    }
+    if (value > 1) {
+      return 1
+    }
+    return value
+  }
+
+  constructor(id: string, options: ConnectStreamOptions, services: StreamPlatformServices, factory: StreamTransportFactory) {
+    this.id = id
+    this.options = options
+    this.services = services
+    this.factory = factory
+
+    this.streamProtocol = options.protocol == null ? 'sse' : options.protocol
+    this.method = options.method == null ? 'GET' : options.method
+    this.headers = StreamEngine.buildHeaderList(options)
+    this.bodyText = StreamEngine.buildBodyText(options)
+    this.connectTimeoutMs = options.connectTimeoutMs == null ? 30000 : StreamEngine.clampPositive(options.connectTimeoutMs, 30000)
+    this.idleTimeoutMs = options.idleTimeoutMs == null ? 0 : StreamEngine.clampNonNegative(options.idleTimeoutMs, 0)
+    this.totalTimeoutMs = options.totalTimeoutMs == null ? 0 : StreamEngine.clampNonNegative(options.totalTimeoutMs, 0)
+    this.maxBufferBytes = options.maxBufferBytes == null ? 1048576 : StreamEngine.clampMin(options.maxBufferBytes, 1024, 1048576)
+    this.maxMessageBytes = options.maxMessageBytes == null ? 524288 : StreamEngine.clampMin(options.maxMessageBytes, 1024, 524288)
+    this.initialLastEventId = options.lastEventId == null ? '' : options.lastEventId
+
+    const rc = options.reconnect
+    this.reconnectOptions = {
+      enabled: rc == null ? false : (rc.enabled == null ? false : rc.enabled),
+      maxAttempts: StreamEngine.clampNonNegative(rc == null ? -1 : (rc.maxAttempts == null ? -1 : rc.maxAttempts), 3),
+      initialDelayMs: StreamEngine.clampNonNegative(rc == null ? -1 : (rc.initialDelayMs == null ? -1 : rc.initialDelayMs), 1000),
+      maxDelayMs: StreamEngine.clampNonNegative(rc == null ? -1 : (rc.maxDelayMs == null ? -1 : rc.maxDelayMs), 30000),
+      multiplier: StreamEngine.clampMin(rc == null ? -1 : (rc.multiplier == null ? -1 : rc.multiplier), 1, 2),
+      jitterRatio: StreamEngine.clampRange01(rc == null ? -1 : (rc.jitterRatio == null ? -1 : rc.jitterRatio), 0.2),
+      useServerRetry: rc == null ? true : (rc.useServerRetry == null ? true : rc.useServerRetry),
+      policy: rc == null ? null : rc.policy
+    } as ResolvedReconnect
+
+    const rv = options.recovery
+    this.recovery = {
+      reconnectOnNetworkRestored: rv == null ? false : (rv.reconnectOnNetworkRestored == null ? false : rv.reconnectOnNetworkRestored),
+      reconnectOnForeground: rv == null ? false : (rv.reconnectOnForeground == null ? false : rv.reconnectOnForeground),
+      foregroundMinBackgroundMs: StreamEngine.clampNonNegative(rv == null ? -1 : (rv.foregroundMinBackgroundMs == null ? -1 : rv.foregroundMinBackgroundMs), 1000),
+      deferRetryWhileOffline: rv == null ? true : (rv.deferRetryWhileOffline == null ? true : rv.deferRetryWhileOffline),
+      deferRetryWhileBackground: rv == null ? true : (rv.deferRetryWhileBackground == null ? true : rv.deferRetryWhileBackground)
+    } as ResolvedRecovery
+
+    const bc = options.batch
+    this.batch = {
+      enabled: bc == null ? false : (bc.enabled == null ? false : bc.enabled),
+      intervalMs: StreamEngine.clampMin(bc == null ? -1 : (bc.intervalMs == null ? -1 : bc.intervalMs), 1, 16),
+      maxItems: StreamEngine.clampMin(bc == null ? -1 : (bc.maxItems == null ? -1 : bc.maxItems), 1, 20)
+    } as ResolvedBatch
+
+    const tc = options.terminal
+    this.terminal = {
+      enabled: tc == null ? false : (tc.enabled == null ? false : tc.enabled),
+      dataEquals: tc == null ? ([] as Array<string>) : (tc.dataEquals == null ? ([] as Array<string>) : tc.dataEquals),
+      eventEquals: tc == null ? ([] as Array<string>) : (tc.eventEquals == null ? ([] as Array<string>) : tc.eventEquals),
+      trimData: tc == null ? true : (tc.trimData == null ? true : tc.trimData),
+      deliverMessage: tc == null ? false : (tc.deliverMessage == null ? false : tc.deliverMessage)
+    } as ResolvedTerminal
+
+    this.decoder = new Utf8Decoder()
+    this.lineBuffer = ''
+    this.sseData = ''
+    this.sseEvent = ''
+    this.sseId = ''
+    this.serverRetryMs = -1
+    this.firstTextSeen = false
+
+    this.state = STATE_IDLE
+    this.completed = false
+    this.aborted = false
+    this.hasStartedOnce = false
+    this.reconnected = false
+    this.receivedFirstMessage = false
+    this.retryPeriodStartAt = 0
+    this.lastStatusCode = 0
+    this.lastOpenHeaders = [] as Array<StreamHeader>
+    this.transport = null
+
+    this.createdAtMs = services.now()
+    this.openedAtMs = 0
+    this.firstByteAtMs = 0
+    this.completedAtMs = 0
+    this.receivedBytes = 0
+    this.chunkCount = 0
+    this.messageCount = 0
+    this.errorCount = 0
+    this.reconnectCount = 0
+    this.retryAfterCount = 0
+    this.retryDelayMsTotal = 0
+    this.retryBudgetExhaustedCount = 0
+    this.terminalMatchCount = 0
+    this.batchFlushCount = 0
+    this.networkChangeCount = 0
+    this.foregroundRecoveryCount = 0
+    this.lastEventId = this.initialLastEventId
+
+    this.connectTimer = -1
+    this.idleTimer = -1
+    this.totalTimer = -1
+    this.reconnectTimer = -1
+    this.batchTimer = -1
+
+    this.chunkBatch = [] as Array<StreamChunkEvent>
+    this.messageBatch = [] as Array<StreamMessage>
+
+    this.appState = 'foreground'
+    this.isConnected = true
+    this.networkType = 'unknown'
+    this.backgroundEnteredAt = 0
+    this.reconnectPending = false
+
+    this.lifeEvents = [] as Array<string>
+  }
+
+  // ---------------------------------------------------------------- 对外控制接口
+
+  start(): void {
+    const error = this.validate()
+    if (error != null) {
+      this.emitError(error.errCode, error.errMsg)
+      this.finish(this.errorReason(error.errCode))
+      return
+    }
+    this.logEvent('start')
+    this.beginAttempt()
+  }
+
+  getId(): string {
+    return this.id
+  }
+
+  getState(): StreamConnectionState {
+    return this.state
+  }
+
+  getMetrics(): StreamMetrics {
+    const now = this.services.now()
+    let durationMs = 0
+    if (this.completedAtMs != 0) {
+      durationMs = (this.completedAtMs.toDouble() - this.createdAtMs.toDouble()).toInt()
+    } else {
+      durationMs = (now.toDouble() - this.createdAtMs.toDouble()).toInt()
+    }
+    let connectDurationMs = 0
+    if (this.openedAtMs != 0) {
+      connectDurationMs = (this.openedAtMs.toDouble() - this.createdAtMs.toDouble()).toInt()
+    }
+    let firstByteDurationMs = 0
+    if (this.firstByteAtMs != 0) {
+      firstByteDurationMs = (this.firstByteAtMs.toDouble() - this.createdAtMs.toDouble()).toInt()
+    }
+    return {
+      connectionId: this.id,
+      state: this.state,
+      createdAtMs: this.createdAtMs,
+      openedAtMs: this.openedAtMs,
+      firstByteAtMs: this.firstByteAtMs,
+      completedAtMs: this.completedAtMs,
+      connectDurationMs: connectDurationMs,
+      firstByteDurationMs: firstByteDurationMs,
+      durationMs: durationMs,
+      receivedBytes: this.receivedBytes,
+      chunkCount: this.chunkCount,
+      messageCount: this.messageCount,
+      errorCount: this.errorCount,
+      reconnectCount: this.reconnectCount,
+      retryAfterCount: this.retryAfterCount,
+      retryDelayMsTotal: this.retryDelayMsTotal,
+      retryBudgetExhaustedCount: this.retryBudgetExhaustedCount,
+      terminalMatchCount: this.terminalMatchCount,
+      batchFlushCount: this.batchFlushCount,
+      networkChangeCount: this.networkChangeCount,
+      foregroundRecoveryCount: this.foregroundRecoveryCount
+    } as StreamMetrics
+  }
+
+  exportDiagnostics(): string {
+    const now = this.services.now()
+    const sb: Array<string> = []
+    sb.push('{')
+    sb.push('"connectionId":"' + this.esc(this.id) + '"')
+    sb.push(',"platform":"' + this.esc(this.services.platformName) + '"')
+    sb.push(',"state":"' + this.state + '"')
+    sb.push(',"protocol":"' + this.streamProtocol + '"')
+    sb.push(',"method":"' + this.method + '"')
+    sb.push(',"url":"' + this.esc(this.sanitizeUrl(this.options.url)) + '"')
+    sb.push(',"statusCode":' + this.lastStatusCode.toString())
+    sb.push(',"createdAtMs":' + this.createdAtMs.toString())
+    sb.push(',"openedAtMs":' + this.openedAtMs.toString())
+    sb.push(',"firstByteAtMs":' + this.firstByteAtMs.toString())
+    sb.push(',"completedAtMs":' + this.completedAtMs.toString())
+    sb.push(',"receivedBytes":' + this.receivedBytes.toString())
+    sb.push(',"chunkCount":' + this.chunkCount.toString())
+    sb.push(',"messageCount":' + this.messageCount.toString())
+    sb.push(',"errorCount":' + this.errorCount.toString())
+    sb.push(',"reconnectCount":' + this.reconnectCount.toString())
+    sb.push(',"retryAfterCount":' + this.retryAfterCount.toString())
+    sb.push(',"retryDelayMsTotal":' + this.retryDelayMsTotal.toString())
+    sb.push(',"terminalMatchCount":' + this.terminalMatchCount.toString())
+    sb.push(',"batchFlushCount":' + this.batchFlushCount.toString())
+    sb.push(',"headerNames":[' + this.headerNamesJson() + ']')
+    sb.push(',"lifeEvents":[' + this.lifeEventsJson() + ']')
+    sb.push('}')
+    return sb.join('')
+  }
+
+  reconnect(reason?: string): boolean {
+    // 可行性判断同步返回。
+    if (this.completed || this.aborted) {
+      return false
+    }
+    const rc = this.reconnectOptions
+    if (!rc.enabled) {
+      return false
+    }
+    if (this.reconnectCount >= rc.maxAttempts) {
+      return false
+    }
+    const host = this
+    this.services.dispatch(() => {
+      host.logEvent('reconnect:manual')
+      host.forceReconnect('manual')
+    })
+    return true
+  }
+
+  abort(reason?: string): void {
+    if (this.aborted) {
+      return
+    }
+    this.aborted = true
+    const host = this
+    this.services.dispatch(() => {
+      if (!host.completed) {
+        host.finish('abort')
+      }
+    })
+  }
+
+  // ---------------------------------------------------------------- 环境通知
+
+  onAppState(state: StreamAppState): void {
+    const changed = this.appState !== state
+    this.appState = state
+    if (state === 'background') {
+      this.backgroundEnteredAt = this.services.now()
+    } else {
+      // foreground
+      const rv = this.recovery
+      const backgroundMs = this.services.now() - this.backgroundEnteredAt
+      if (
+        rv.reconnectOnForeground &&
+        this.backgroundEnteredAt != 0 &&
+        backgroundMs >= rv.foregroundMinBackgroundMs &&
+        !this.completed &&
+        !this.aborted
+      ) {
+        this.foregroundRecoveryCount += 1
+        this.logEvent('recovery:foreground')
+        this.forceReconnect('app-foreground')
+      }
+      if (this.reconnectPending && !rv.deferRetryWhileBackground) {
+        this.resumePendingReconnect()
+      }
+    }
+    if (changed) {
+      this.emitEnvironmentChange('app-state')
+    }
+  }
+
+  onNetworkChange(isConnected: boolean, networkType: string): void {
+    this.networkChangeCount += 1
+    const wasConnected = this.isConnected
+    this.isConnected = isConnected
+    this.networkType = networkType
+    this.logEvent('network:' + (isConnected ? 'up' : 'down'))
+    if (isConnected && !wasConnected) {
+      const rv = this.recovery
+      if (rv.reconnectOnNetworkRestored && !this.completed && !this.aborted) {
+        this.logEvent('recovery:network')
+        this.forceReconnect('network-restored')
+      }
+    }
+    if (this.reconnectPending && !this.isOfflineDeferred()) {
+      this.resumePendingReconnect()
+    }
+    this.emitEnvironmentChange('network')
+  }
+
+  // ---------------------------------------------------------------- 传输层回调（平台保证已切主线程）
+
+  onTransportOpen(statusCode: number, headers: Array<StreamHeader>): void {
+    if (this.completed || this.aborted) {
+      this.safeAbortTransport()
+      return
+    }
+    this.cancelTimer(this.connectTimer)
+    this.lastStatusCode = statusCode
+    this.lastOpenHeaders = headers
+    // 非 2xx 视为 HTTP 状态异常，走统一失败与重连策略。
+    if (statusCode != 0 && (statusCode < 200 || statusCode > 299)) {
+      this.logEvent('http:' + statusCode.toString())
+      this.handleFailure(9098007, 'HTTP 状态码 ' + statusCode.toString(), statusCode)
+      return
+    }
+    if (this.openedAtMs == 0) {
+      this.openedAtMs = this.services.now()
+    }
+    this.logEvent('open')
+    this.setState(STATE_OPEN)
+    this.emitOpen(statusCode, headers)
+    this.scheduleIdleTimer()
+  }
+
+  onTransportBytes(bytes: Uint8Array): void {
+    if (this.completed || this.aborted) {
+      return
+    }
+    this.receivedBytes += bytes.length
+    if (this.firstByteAtMs == 0) {
+      this.firstByteAtMs = this.services.now()
+    }
+    this.scheduleIdleTimer()
+    // UTF-8 增量解码
+    let text = ''
+    try {
+      text = this.decoder.push(bytes)
+    } catch (e) {
+      this.handleFailure(9098009, 'UTF-8 解码失败：' + e.toString(), this.lastStatusCode)
+      return
+    }
+    if (text.length == 0) {
+      return
+    }
+    if (!this.firstTextSeen) {
+      this.firstTextSeen = true
+        if (this.streamProtocol === 'sse' && text.charCodeAt(0) == 0xfeff) {
+        text = text.substring(1)
+      }
+    }
+    this.chunkCount += 1
+    this.emitChunk(text)
+    this.pushText(text)
+    if (this.completed || this.aborted) {
+      return
+    }
+    this.checkBufferLimit()
+  }
+
+  onTransportEnded(): void {
+    if (this.completed || this.aborted) {
+      return
+    }
+    if (this.state !== STATE_OPEN) {
+      // 非打开状态下的远端结束（如非 2xx 失败后）由失败流程处理
+      return
+    }
+    this.cancelTimer(this.idleTimer)
+    let tail = ''
+    try {
+      tail = this.decoder.flush()
+    } catch (e) {
+      this.handleFailure(9098009, 'UTF-8 序列在流结束时不完整：' + e.toString(), this.lastStatusCode)
+      return
+    }
+    if (tail.length > 0) {
+        if (this.streamProtocol === 'sse' && !this.firstTextSeen && tail.charCodeAt(0) == 0xfeff) {
+        tail = tail.substring(1)
+      }
+      this.firstTextSeen = true
+      this.chunkCount += 1
+      this.emitChunk(tail)
+      this.pushText(tail)
+    }
+    this.logEvent('remote-end')
+    // 远端正常结束后的重连策略
+    if (!this.reconnectOptions.enabled) {
+      this.finish('remote-end')
+      return
+    }
+    const policy = this.reconnectOptions.policy
+    let remoteEnd: StreamRemoteEndPolicy = 'always'
+    if (policy != null && policy.remoteEnd != null) {
+      remoteEnd = policy.remoteEnd
+    }
+    if (remoteEnd === 'never') {
+      this.finish('remote-end')
+      return
+    }
+    if (remoteEnd === 'before-first-message' && this.receivedFirstMessage) {
+      this.finish('remote-end')
+      return
+    }
+    if (this.reconnectCount >= this.reconnectOptions.maxAttempts) {
+      this.finish('remote-end')
+      return
+    }
+    this.scheduleReconnect(this.computeRetryDelayMs(0, false), 'client', 0)
+  }
+
+  onTransportError(code: StreamErrorCode, message: string): void {
+    this.handleFailure(code, message, this.lastStatusCode)
+  }
+
+  // ---------------------------------------------------------------- 内部：重连调度
+
+  private forceReconnect(source: StreamRecoverySource): void {
+    if (this.completed || this.aborted) {
+      return
+    }
+    this.cancelTimer(this.reconnectTimer)
+    this.reconnectPending = false
+    this.cancelTimer(this.connectTimer)
+    this.cancelTimer(this.idleTimer)
+    this.safeAbortTransport()
+    this.beginAttempt()
+  }
+
+  private scheduleReconnect(delayMs: number, source: string, statusCode: number): void {
+    if (this.completed || this.aborted) {
+      return
+    }
+    const rc = this.reconnectOptions
+    if (this.reconnectCount >= rc.maxAttempts) {
+      this.finishExhausted()
+      return
+    }
+    // 累计预算：本次等待会让总耗时超过预算则放弃。
+    if (this.isBudgetExhausted(delayMs)) {
+      this.retryBudgetExhaustedCount += 1
+      this.finish('retry-budget-exhausted')
+      return
+    }
+    const attempt = this.reconnectCount + 1
+    this.retryDelayMsTotal += delayMs
+    this.setState(STATE_RECONNECT_WAIT)
+    this.emitRetry(attempt, delayMs, source, statusCode)
+    // 离线 / 后台期间挂起重连计时
+    if (this.isDeferred()) {
+      this.reconnectPending = true
+      this.logEvent('reconnect-pending')
+      return
+    }
+    this.logEvent('reconnect-wait:' + delayMs.toString())
+    const host = this
+    this.reconnectTimer = this.services.schedule(delayMs, () => {
+      host.reconnectTimer = -1
+      host.beginAttempt()
+    })
+  }
+
+  private resumePendingReconnect(): void {
+    if (!this.reconnectPending || this.completed || this.aborted) {
+      return
+    }
+    this.reconnectPending = false
+    this.logEvent('reconnect-resume')
+    const host = this
+    this.reconnectTimer = this.services.schedule(0, () => {
+      host.reconnectTimer = -1
+      host.beginAttempt()
+    })
+  }
+
+  private isDeferred(): boolean {
+    if (!this.isConnected && this.recovery.deferRetryWhileOffline) {
+      return true
+    }
+    if (this.appState === 'background' && this.recovery.deferRetryWhileBackground) {
+      return true
+    }
+    return false
+  }
+
+  private isOfflineDeferred(): boolean {
+    return !this.isConnected && this.recovery.deferRetryWhileOffline
+  }
+
+  private isBudgetExhausted(nextDelayMs: number): boolean {
+    const policy = this.reconnectOptions.policy
+    if (policy == null) {
+      return false
+    }
+    const budget = policy.maxElapsedMs == null ? 0 : policy.maxElapsedMs
+    if (budget <= 0) {
+      return false
+    }
+    const start = this.retryPeriodStartAt
+    if (start == 0) {
+      return false
+    }
+    const elapsed = this.services.now() - start
+    return elapsed + nextDelayMs > budget
+  }
+
+  private finishExhausted(): void {
+    this.logEvent('reconnect-exhausted')
+    this.finish('reconnect-exhausted')
+  }
+
+  private computeRetryDelayMs(statusCode: number, hasRetryAfter: boolean): number {
+    const rc = this.reconnectOptions
+    const policy = rc.policy
+    // 1) HTTP Retry-After 优先
+    if (hasRetryAfter && policy != null && policy.respectRetryAfter != null && policy.respectRetryAfter && statusCode != 0) {
+      const headerValue = this.findHeader(this.lastOpenHeaders, 'retry-after')
+      if (headerValue != null && headerValue.length > 0) {
+        let delay = this.parseRetryAfterMs(headerValue)
+        if (delay > 0) {
+          const maxRetryAfterMs = policy.maxRetryAfterMs == null ? 60000 : policy.maxRetryAfterMs
+          if (delay > maxRetryAfterMs) {
+            delay = maxRetryAfterMs
+          }
+          this.retryAfterCount += 1
+          return delay
+        }
+      }
+    }
+    // 2) SSE retry 字段
+    if (rc.useServerRetry && this.serverRetryMs > 0) {
+      return this.serverRetryMs
+    }
+    // 3) 客户端指数退避 + 抖动
+    const attempt = this.reconnectCount + 1
+    const multiplier = rc.multiplier < 1 ? 1 : rc.multiplier
+    let base = rc.initialDelayMs
+    for (let i = 1; i < attempt; i++) {
+      base = base * multiplier
+    }
+    if (base > rc.maxDelayMs) {
+      base = rc.maxDelayMs
+    }
+    const jitterRatio = rc.jitterRatio < 0 ? 0 : (rc.jitterRatio > 1 ? 1 : rc.jitterRatio)
+    if (jitterRatio > 0) {
+      const delta = base * jitterRatio
+      base = base - delta + this.random01() * delta * 2
+      if (base < 0) {
+        base = 0
+      }
+    }
+    return Math.round(base)
+  }
+
+  private parseRetryAfterMs(value: string): number {
+    const trimmed = value.trim()
+    if (trimmed.length == 0) {
+      return -1
+    }
+    // 十进制秒
+    let isNumber = true
+    let k = 0
+    const kn = trimmed.length
+    while (k < kn) {
+      const c = trimmed.charCodeAt(k)
+      // UTS App 端 charCodeAt 返回可空 number，越界/异常时先按非数字处理。
+      if (c == null) {
+        isNumber = false
+        break
+      }
+      if (!((c >= 48 && c <= 57) || c == 46)) {
+        isNumber = false
+        break
+      }
+      k += 1
+    }
+    if (isNumber) {
+      // UTS 中 Number() 是抽象类，字符串转数字需使用全局 parseFloat。
+      const sec = parseFloat(trimmed)
+      if (sec >= 0) {
+        return Math.round(sec * 1000)
+      }
+      return -1
+    }
+    // IMF-fixdate
+    const parsed = this.services.parseHttpDateMs(trimmed)
+    if (parsed < 0) {
+      return -1
+    }
+    const delta = parsed - this.services.now()
+    return delta > 0 ? delta : 0
+  }
+
+  // ---------------------------------------------------------------- 内部：失败处理
+
+  private handleFailure(code: StreamErrorCode, message: string, statusCode: number): void {
+    if (this.completed || this.aborted) {
+      return
+    }
+    this.errorCount += 1
+    this.logEvent('error:' + code.toString())
+    this.emitError(code, message)
+    const rc = this.reconnectOptions
+    if (!rc.enabled) {
+      // finish 只接收一个 reason；statusCode 由 this.lastStatusCode 提供。
+      this.finish(this.errorReason(code))
+      return
+    }
+    // 状态码禁止列表优先
+    const policy = rc.policy
+    if (policy != null && statusCode != 0) {
+      const nonRetryable = policy.nonRetryableStatusCodes
+      if (nonRetryable != null && this.statusIn(nonRetryable, statusCode)) {
+        this.finish(this.errorReason(code))
+        return
+      }
+    }
+    if (!this.shouldRetryFailure(code, statusCode, policy)) {
+      this.finish(this.errorReason(code))
+      return
+    }
+    // 首次可重试失败，开始预算周期
+    if (this.retryPeriodStartAt == 0) {
+      this.retryPeriodStartAt = this.services.now()
+    }
+    const hasRetryAfter = policy != null && policy.respectRetryAfter != null && policy.respectRetryAfter
+    const delay = this.computeRetryDelayMs(statusCode, hasRetryAfter)
+    this.scheduleReconnect(delay, this.retrySource(), statusCode)
+  }
+
+  private shouldRetryFailure(code: StreamErrorCode, statusCode: number, policy: StreamRetryPolicyOptions | null): boolean {
+    if (statusCode == 0) {
+      // 无响应：网络 / 读取 / 解码 / 解析 / 超时错误可重试
+      return true
+    }
+    if (policy != null) {
+      const retryable = policy.retryableStatusCodes
+      if (retryable != null && this.statusIn(retryable, statusCode)) {
+        return true
+      }
+    }
+    if (policy != null && policy.respectRetryAfter != null && policy.respectRetryAfter) {
+      const headerValue = this.findHeader(this.lastOpenHeaders, 'retry-after')
+      if (headerValue != null && headerValue.length > 0) {
+        return true
+      }
+    }
+    // 2xx 之后发生的流错误可重试；非 2xx 状态码默认不重试
+    return statusCode >= 200 && statusCode <= 299
+  }
+
+  private retrySource(): string {
+    const policy = this.reconnectOptions.policy
+    if (policy != null && policy.respectRetryAfter != null && policy.respectRetryAfter) {
+      const headerValue = this.findHeader(this.lastOpenHeaders, 'retry-after')
+      if (headerValue != null && headerValue.length > 0) {
+        return 'retry-after'
+      }
+    }
+    if (this.reconnectOptions.useServerRetry && this.serverRetryMs > 0) {
+      return 'server'
+    }
+    return 'client'
+  }
+
+  private statusIn(list: Array<any> | null, code: number): boolean {
+    if (list == null) {
+      return false
+    }
+    const n = list.length
+    for (let i = 0; i < n; i++) {
+      const item = list[i]
+      if (typeof item === 'number' && item === code) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private errorReason(code: StreamErrorCode): StreamCompleteReason {
+    if (code == 9098004 || code == 9098005 || code == 9098006) {
+      return 'timeout'
+    }
+    return 'error'
+  }
+
+  // ---------------------------------------------------------------- 内部：解析
+
+  private pushText(text: string): void {
+    if (this.streamProtocol === 'raw') {
+      if (text.length > 0) {
+        this.emitMessage(text, '', this.lastEventId)
+      }
+      return
+    }
+    this.lineBuffer += text
+    const lines = this.consumeLines()
+    const ln = lines.length
+    for (let i = 0; i < ln; i++) {
+      const line = lines[i]
+      if (this.streamProtocol === 'sse') {
+        this.processSseLine(line)
+      } else {
+        // line / jsonl：空行跳过
+        if (line.length == 0) {
+          continue
+        }
+        if (this.streamProtocol === 'jsonl') {
+          // UTS App 端 any 是非空类型，需显式声明可空以承接 JSON.parse 的 null 结果。
+          let parsed: any | null = null
+          try {
+            parsed = JSON.parse(line)
+          } catch (e) {
+            this.handleFailure(9098011, 'JSONL 第 ' + (this.messageCount + 1).toString() + ' 行不是合法 JSON', this.lastStatusCode)
+            return
+          }
+          this.emitMessage(line, '', this.lastEventId, parsed)
+        } else {
+          this.emitMessage(line, '', this.lastEventId)
+        }
+      }
+    }
+  }
+
+  private processSseLine(line: string): void {
+    if (line.length == 0) {
+      // 空行：派发当前事件
+      this.dispatchSseEvent()
+      return
+    }
+    if (line.charAt(0) === ':') {
+      // 注释心跳
+      return
+    }
+    const colon = line.indexOf(':')
+    let field = ''
+    let value = ''
+    if (colon < 0) {
+      field = line
+      value = ''
+    } else {
+      field = line.substring(0, colon)
+      value = line.substring(colon + 1)
+      if (value.length > 0 && value.charAt(0) === ' ') {
+        value = value.substring(1)
+      }
+    }
+    if (field === 'data') {
+      if (this.sseData.length > 0) {
+        this.sseData += '\n'
+      }
+      this.sseData += value
+    } else if (field === 'event') {
+      this.sseEvent = value
+    } else if (field === 'id') {
+      // id 包含 null 字符时忽略（SSE 规范）
+      if (value.indexOf('\u0000') < 0) {
+        this.sseId = value
+        this.lastEventId = value
+      }
+    } else if (field === 'retry') {
+      // UTS 中 Number() 是抽象类，字符串转数字需使用全局 parseFloat。
+      const parsed = parseFloat(value)
+      if (parsed > 0) {
+        this.serverRetryMs = parsed
+        this.emitRetry(0, parsed, 'server', 0)
+      }
+    }
+    // 其他字段忽略
+  }
+
+  private dispatchSseEvent(): void {
+    if (this.sseData.length == 0 && this.sseEvent.length == 0) {
+      return
+    }
+    const data = this.sseData
+    const event = this.sseEvent.length > 0 ? this.sseEvent : 'message'
+    const id = this.sseId.length > 0 ? this.sseId : this.lastEventId
+    this.sseData = ''
+    this.sseEvent = ''
+    this.emitMessage(data, event, id)
+  }
+
+  /**
+   * 从 lineBuffer 中取出所有完整行；\n / \r\n / \r 均视为行结束符。
+   */
+  private consumeLines(): Array<string> {
+    const out: Array<string> = []
+    const buf = this.lineBuffer
+    let start = 0
+    let i = 0
+    const n = buf.length
+    while (i < n) {
+      const c = buf.charAt(i)
+      if (c === '\n') {
+        let line = buf.substring(start, i)
+        if (line.length > 0 && line.charAt(line.length - 1) === '\r') {
+          line = line.substring(0, line.length - 1)
+        }
+        out.push(line)
+        i += 1
+        start = i
+      } else if (c === '\r') {
+        const line = buf.substring(start, i)
+        out.push(line)
+        if (i + 1 < n && buf.charAt(i + 1) === '\n') {
+          i += 2
+        } else {
+          i += 1
+        }
+        start = i
+      } else {
+        i += 1
+      }
+    }
+    if (start > 0) {
+      this.lineBuffer = buf.substring(start)
+    }
+    return out
+  }
+
+  private currentFrameChars(): number {
+    if (this.streamProtocol === 'sse') {
+      return this.lineBuffer.length + this.sseData.length
+    }
+    if (this.streamProtocol === 'raw') {
+      return 0
+    }
+    return this.lineBuffer.length
+  }
+
+  private checkBufferLimit(): void {
+    const chars = this.currentFrameChars()
+    if (chars > this.maxBufferBytes) {
+      this.handleFailure(9098012, '未完成帧超过 maxBufferBytes(' + this.maxBufferBytes.toString() + ')', this.lastStatusCode)
+    }
+  }
+
+  // ---------------------------------------------------------------- 内部：消息 / 分片投递与批处理
+
+  private emitChunk(text: string): void {
+    const ev: StreamChunkEvent = {
+      connectionId: this.id,
+      text: text,
+      receivedBytes: this.receivedBytes
+    } as StreamChunkEvent
+    if (this.batch.enabled && this.options.onChunkBatch != null) {
+      this.chunkBatch.push(ev)
+      this.maybeScheduleBatchFlush()
+    } else if (this.options.onChunk != null) {
+      this.options.onChunk(ev)
+    }
+  }
+
+  private emitMessage(data: string, event: string, id: string, json: any | null = null): void {
+    if (data.length > this.maxMessageBytes) {
+      this.handleFailure(9098013, '单条消息超过 maxMessageBytes(' + this.maxMessageBytes.toString() + ')', this.lastStatusCode)
+      return
+    }
+    if (this.completed || this.aborted) {
+      return
+    }
+    this.messageCount += 1
+    this.receivedFirstMessage = true
+    if (this.retryPeriodStartAt != 0) {
+      // 成功收到首条业务消息，重置重试预算周期
+      this.retryPeriodStartAt = 0
+    }
+    const message: StreamMessage = {
+      connectionId: this.id,
+      protocol: this.streamProtocol,
+      data: data,
+      event: event,
+      id: id,
+      json: json,
+      sequence: this.messageCount
+    } as StreamMessage
+
+    if (this.terminal.enabled && this.checkTerminal(message)) {
+      return
+    }
+    this.deliverMessage(message)
+  }
+
+  private deliverMessage(message: StreamMessage): void {
+    if (this.batch.enabled && this.options.onMessageBatch != null) {
+      this.messageBatch.push(message)
+      this.maybeScheduleBatchFlush()
+    } else if (this.options.onMessage != null) {
+      this.options.onMessage(message)
+    }
+  }
+
+  private checkTerminal(message: StreamMessage): boolean {
+    let hit = false
+    let source: string = 'data'
+    const dataCandidate = this.terminal.trimData ? message.data.trim() : message.data
+    if (this.terminal.dataEquals != null && this.contains(this.terminal.dataEquals, dataCandidate)) {
+      hit = true
+      source = 'data'
+    } else if (this.terminal.eventEquals != null && this.contains(this.terminal.eventEquals, message.event)) {
+      hit = true
+      source = 'event'
+    }
+    if (!hit) {
+      return false
+    }
+    this.terminalMatchCount += 1
+    this.logEvent('terminal:' + source)
+    const ev: StreamTerminalEvent = {
+      connectionId: this.id,
+      source: source === 'data' ? 'data' : 'event',
+      message: message
+    } as StreamTerminalEvent
+    if (this.options.onTerminal != null) {
+      this.options.onTerminal(ev)
+    }
+    if (this.terminal.deliverMessage) {
+      this.deliverMessage(message)
+    }
+    this.flushBatch()
+    this.finish('terminal-message')
+    return true
+  }
+
+  private maybeScheduleBatchFlush(): void {
+    const total = this.chunkBatch.length + this.messageBatch.length
+    if (this.batch.maxItems > 0 && total >= this.batch.maxItems) {
+      this.flushBatch()
+      return
+    }
+    if (this.batchTimer == -1) {
+      const host = this
+      this.batchTimer = this.services.schedule(this.batch.intervalMs, () => {
+        host.batchTimer = -1
+        host.flushBatch()
+      })
+    }
+  }
+
+  private flushBatch(): void {
+    this.cancelTimer(this.batchTimer)
+    if (this.chunkBatch.length > 0) {
+      const items = this.chunkBatch
+      this.chunkBatch = [] as Array<StreamChunkEvent>
+      if (this.options.onChunkBatch != null) {
+        this.options.onChunkBatch(items)
+      }
+      this.batchFlushCount += 1
+    }
+    if (this.messageBatch.length > 0) {
+      const items = this.messageBatch
+      this.messageBatch = [] as Array<StreamMessage>
+      if (this.options.onMessageBatch != null) {
+        this.options.onMessageBatch(items)
+      }
+      this.batchFlushCount += 1
+    }
+  }
+
+  // ---------------------------------------------------------------- 内部：状态 / 事件发出
+
+  private beginAttempt(): void {
+    if (this.completed || this.aborted) {
+      return
+    }
+    if (this.hasStartedOnce) {
+      this.reconnectCount += 1
+      this.reconnected = true
+    } else {
+      this.hasStartedOnce = true
+    }
+    this.logEvent('connecting')
+    this.setState(STATE_CONNECTING)
+    // 重置本次尝试的解析状态
+    this.decoder = new Utf8Decoder()
+    this.lineBuffer = ''
+    this.sseData = ''
+    this.sseEvent = ''
+    this.sseId = ''
+    this.serverRetryMs = -1
+    this.firstTextSeen = false
+    this.receivedFirstMessage = false
+    this.lastStatusCode = 0
+    this.lastOpenHeaders = [] as Array<StreamHeader>
+    // 计时器
+    this.cancelTimer(this.connectTimer)
+    this.cancelTimer(this.idleTimer)
+    if (this.totalTimeoutMs > 0 && this.totalTimer == -1) {
+      const host = this
+      this.totalTimer = this.services.schedule(this.totalTimeoutMs, () => {
+        host.totalTimer = -1
+        host.handleFailure(9098006, '连接总时长超过 totalTimeoutMs', 0)
+      })
+    }
+    const host = this
+    this.connectTimer = this.services.schedule(this.connectTimeoutMs, () => {
+      host.connectTimer = -1
+      if (host.state === STATE_CONNECTING) {
+        host.handleFailure(9098004, '连接建立超过 connectTimeoutMs', 0)
+      }
+    })
+    // 发起传输
+    const spec = this.buildSpec() as StreamTransportSpec
+    const events = new StreamTransportEvents()
+    events.onOpen = (code: number, hs: Array<StreamHeader>): void => {
+      host.onTransportOpen(code, hs)
+    }
+    events.onBytes = (bytes: Uint8Array): void => {
+      host.onTransportBytes(bytes)
+    }
+    events.onEnded = (): void => {
+      host.onTransportEnded()
+    }
+    events.onError = (code: StreamErrorCode, message: string): void => {
+      host.onTransportError(code, message)
+    }
+    try {
+      this.transport = this.factory(spec, events)
+    } catch (e) {
+      this.handleFailure(9098003, '发起请求失败：' + e.toString(), 0)
+      return
+    }
+  }
+
+  private buildSpec(): StreamTransportSpec {
+    // 断线续传：把最近 id 写入 Last-Event-ID 请求头
+    let headers = this.headers
+    if (this.lastEventId.length > 0 && this.findHeader(headers, 'last-event-id') == null) {
+      const copy: Array<StreamHeader> = []
+      const hn = headers.length
+      for (let i = 0; i < hn; i++) {
+        copy.push(headers[i])
+      }
+      copy.push({ name: 'Last-Event-ID', value: this.lastEventId } as StreamHeader)
+      headers = copy
+    }
+    return {
+      url: this.options.url,
+      method: this.method,
+      headers: headers,
+      bodyText: this.bodyText,
+      connectTimeoutMs: this.connectTimeoutMs,
+      lastEventId: this.lastEventId
+    } as StreamTransportSpec
+  }
+
+  private setState(next: StreamConnectionState): void {
+    if (this.state === next) {
+      return
+    }
+    const prev = this.state
+    this.state = next
+    if (this.options.onStateChange != null) {
+      const ev: StreamStateEvent = {
+        connectionId: this.id,
+        previousState: prev,
+        state: next
+      } as StreamStateEvent
+      this.options.onStateChange(ev)
+    }
+  }
+
+  private emitOpen(statusCode: number, headers: Array<StreamHeader>): void {
+    const ev: StreamOpenEvent = {
+      connectionId: this.id,
+      statusCode: statusCode,
+      headers: headers,
+      platform: this.services.platformName,
+      reconnected: this.reconnected
+    } as StreamOpenEvent
+    if (this.options.onOpen != null) {
+      this.options.onOpen(ev)
+    }
+    if (this.options.success != null) {
+      this.options.success(ev)
+    }
+  }
+
+  private emitRetry(attempt: number, delayMs: number, source: string, statusCode: number): void {
+    if (this.options.onRetry == null) {
+      return
+    }
+    const ev: StreamRetryEvent = {
+      connectionId: this.id,
+      attempt: attempt,
+      delayMs: delayMs,
+      source: this.toRetrySource(source),
+      statusCode: statusCode,
+      elapsedMs: this.retryPeriodStartAt != 0 ? this.services.now() - this.retryPeriodStartAt : 0,
+      remainingAttempts: this.reconnectOptions.maxAttempts - this.reconnectCount - (attempt > 0 ? 1 : 0)
+    } as StreamRetryEvent
+    this.options.onRetry(ev)
+  }
+
+  private toRetrySource(source: string): 'server' | 'client' | 'retry-after' | StreamRecoverySource {
+    if (source === 'server') {
+      return 'server'
+    }
+    if (source === 'retry-after') {
+      return 'retry-after'
+    }
+    if (source === 'manual' || source === 'network-restored' || source === 'app-foreground') {
+      return source as StreamRecoverySource
+    }
+    return 'client'
+  }
+
+  private emitEnvironmentChange(kind: string): void {
+    if (this.options.onEnvironmentChange == null) {
+      return
+    }
+    const ev: StreamEnvironmentEvent = {
+      connectionId: this.id,
+      kind: kind === 'app-state' ? 'app-state' : 'network',
+      timestampMs: this.services.now(),
+      isConnected: this.isConnected,
+      networkType: this.networkType,
+      appState: this.appState
+    } as StreamEnvironmentEvent
+    this.options.onEnvironmentChange(ev)
+  }
+
+  private emitError(code: StreamErrorCode, message: string): void {
+    const fail: StreamFail = createStreamFail(code, message, this.id, null)
+    if (this.options.onError != null) {
+      this.options.onError(fail)
+    }
+    if (this.options.fail != null) {
+      this.options.fail(fail)
+    }
+  }
+
+  private finish(reason: StreamCompleteReason): void {
+    if (this.completed) {
+      return
+    }
+    this.completed = true
+    this.completedAtMs = this.services.now()
+    this.cancelTimer(this.connectTimer)
+    this.cancelTimer(this.idleTimer)
+    this.cancelTimer(this.totalTimer)
+    this.cancelTimer(this.reconnectTimer)
+    this.cancelTimer(this.batchTimer)
+    this.safeAbortTransport()
+    this.flushBatch()
+    this.setState(STATE_CLOSED)
+    this.logEvent('complete:' + reason)
+    const ev: StreamCompleteEvent = {
+      connectionId: this.id,
+      reason: reason,
+      manuallyAborted: this.aborted,
+      statusCode: this.lastStatusCode,
+      reconnectCount: this.reconnectCount,
+      lastEventId: this.lastEventId
+    } as StreamCompleteEvent
+    if (this.options.onComplete != null) {
+      this.options.onComplete(ev)
+    }
+    if (this.options.complete != null) {
+      this.options.complete(ev)
+    }
+    this.services.onClosed(this.id)
+  }
+
+  // ---------------------------------------------------------------- 内部：工具
+
+  private validate(): StreamFail | null {
+    const url = this.options.url
+    if (url == null || url.length == 0 || !(url.startsWith('http://') || url.startsWith('https://'))) {
+      return createStreamFail(9098001, 'url 必须是 http 或 https 地址', this.id, null)
+    }
+    if (this.streamProtocol !== 'sse' && this.streamProtocol !== 'line' && this.streamProtocol !== 'jsonl' && this.streamProtocol !== 'raw') {
+      return createStreamFail(9098001, 'protocol 必须是 sse / line / jsonl / raw', this.id, null)
+    }
+    const hasBodyText = this.options.bodyText != null
+    const hasJsonBody = this.options.jsonBody != null
+    if (hasBodyText && hasJsonBody) {
+      return createStreamFail(9098001, 'bodyText 与 jsonBody 互斥', this.id, null)
+    }
+    // 校验状态码列表
+    const policy = this.reconnectOptions.policy
+    if (policy != null) {
+      const retryableCodes = policy.retryableStatusCodes
+      const nonRetryableCodes = policy.nonRetryableStatusCodes
+      if (
+        (retryableCodes != null && !this.validStatusList(retryableCodes)) ||
+        (nonRetryableCodes != null && !this.validStatusList(nonRetryableCodes))
+      ) {
+        return createStreamFail(9098001, 'retryableStatusCodes / nonRetryableStatusCodes 必须在 100-599 之间', this.id, null)
+      }
+    }
+    if (this.reconnectOptions.maxDelayMs < this.reconnectOptions.initialDelayMs) {
+      return createStreamFail(9098001, 'maxDelayMs 不能小于 initialDelayMs', this.id, null)
+    }
+    return null
+  }
+
+  private validStatusList(list: Array<any> | null): boolean {
+    if (list == null) {
+      return true
+    }
+    const n = list.length
+    for (let i = 0; i < n; i++) {
+      const item = list[i]
+      // UTS App 端 any 不能直接做 < / > 比较，先校验类型再显式转为 number。
+      if (typeof item !== 'number') {
+        return false
+      }
+      const num: number = item as number
+      if (num < 100 || num > 599) {
+        return false
+      }
+    }
+    return true
+  }
+
+  private findHeader(list: Array<StreamHeader>, name: string): string | null {
+    const lower = name.toLowerCase()
+    const n = list.length
+    for (let i = 0; i < n; i++) {
+      if (list[i].name.toLowerCase() === lower) {
+        return list[i].value
+      }
+    }
+    return null
+  }
+
+  private contains(list: Array<string>, value: string): boolean {
+    const n = list.length
+    for (let i = 0; i < n; i++) {
+      if (list[i] === value) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private scheduleIdleTimer(): void {
+    this.cancelTimer(this.idleTimer)
+    if (this.idleTimeoutMs <= 0) {
+      return
+    }
+    const host = this
+    this.idleTimer = this.services.schedule(this.idleTimeoutMs, () => {
+      host.idleTimer = -1
+      if (host.state === STATE_OPEN) {
+        host.handleFailure(9098005, '连接超过 idleTimeoutMs 没有新字节', host.lastStatusCode)
+      }
+    })
+  }
+
+  private cancelTimer(id: number): void {
+    if (id != -1) {
+      this.services.cancel(id)
+    }
+  }
+
+  private safeAbortTransport(): void {
+    if (this.transport != null) {
+      try {
+        this.transport.abort()
+      } catch (e) {
+        // 忽略取消异常
+      }
+      this.transport = null
+    }
+  }
+
+  private logEvent(type: string): void {
+    this.lifeEvents.push(type + '@' + this.services.now().toString())
+    if (this.lifeEvents.length > 30) {
+      const drop: Array<string> = []
+      for (let i = this.lifeEvents.length - 30; i < this.lifeEvents.length; i++) {
+        drop.push(this.lifeEvents[i])
+      }
+      this.lifeEvents = drop
+    }
+  }
+
+  private headerNamesJson(): string {
+    const names: Array<string> = []
+    const n = this.lastOpenHeaders.length
+    for (let i = 0; i < n; i++) {
+      names.push('"' + this.esc(this.lastOpenHeaders[i].name) + '"')
+    }
+    return names.join(',')
+  }
+
+  private lifeEventsJson(): string {
+    const parts: Array<string> = []
+    const n = this.lifeEvents.length
+    for (let i = 0; i < n; i++) {
+      parts.push('"' + this.esc(this.lifeEvents[i]) + '"')
+    }
+    return parts.join(',')
+  }
+
+  private sanitizeUrl(url: string): string {
+    const q = url.indexOf('?')
+    if (q >= 0) {
+      return url.substring(0, q)
+    }
+    const h = url.indexOf('#')
+    if (h >= 0) {
+      return url.substring(0, h)
+    }
+    return url
+  }
+
+  private esc(value: string): string {
+    let out = ''
+    const n = value.length
+    for (let i = 0; i < n; i++) {
+      const c = value.charAt(i)
+      if (c === '"') {
+        out += '\\"'
+      } else if (c === '\\') {
+        out += '\\\\'
+      } else if (c === '\n') {
+        out += '\\n'
+      } else if (c === '\r') {
+        out += '\\r'
+      } else if (c === '\t') {
+        out += '\\t'
+      } else {
+        out += c
+      }
+    }
+    return out
+  }
+
+  /**
+   * 确定性伪随机 [0,1)，避免依赖平台 Math.random 的可用性差异，仅用于抖动。
+   */
+  private random01(): number {
+    const seed = (this.services.now() % 2147483647) + this.reconnectCount * 9301 + this.messageCount * 49297 + 1337
+    const t = (seed * 1103515245 + 12345) % 2147483647
+    return (t % 100000) / 100000
+  }
+}

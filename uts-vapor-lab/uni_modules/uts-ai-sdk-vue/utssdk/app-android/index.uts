@@ -1,67 +1,35 @@
 /**
- * app-android 平台实现：HttpURLConnection + 后台线程消费 SSE，
- * 协议负载经主线程 Handler 派发给 js 侧（蒸汽模式页面运行于 js 引擎）。
- * 与 uts-ai-sdk 的差异：本实现是「哑传输」——只做网络 + SSE 分帧 + 中断，
- * 不含任何消息状态机（状态机由 @ai-sdk 的 Chat 类在 js 层完成）。
+ * app-android 平台实现：HttpURLConnection + 后台线程消费 SSE。
+ *
+ * 事件投递采用「队列 + 拉取」：后台线程把完整 SSE 事件帧写入内存队列
+ * （ConcurrentLinkedQueue，线程安全），js 侧经 pollEvents 同步拉取；
+ * 仅发极少量轻通知（type='notify'）加速首帧，通知丢失由 js 轮询兜底。
+ * 不逐帧回调 js —— 实测 UTS 运行时对 js 回调的异步多次调用在首次之后
+ * 会静默失效（无异常无 ANR），见 utssdk/interface.uts PollBridgeEvents 注释。
+ *
+ * 本实现是「哑传输」——只做网络 + SSE 分帧 + 中断，不含任何消息状态机
+ * （状态机由 @ai-sdk 的 Chat 类在 js 层完成）。
+ * 协议无关：分帧由 SseParser 完成（规范级，含 event/id/retry）。
  */
 import HttpURLConnection from 'java.net.HttpURLConnection'
 import URL from 'java.net.URL'
 import Thread from 'java.lang.Thread'
 import BufferedReader from 'java.io.BufferedReader'
 import InputStreamReader from 'java.io.InputStreamReader'
+import ConcurrentLinkedQueue from 'java.util.concurrent.ConcurrentLinkedQueue'
 import Handler from 'android.os.Handler'
 import Looper from 'android.os.Looper'
-import { ChatStreamListener, STREAM_EVENT_PAYLOAD, STREAM_EVENT_DONE, STREAM_EVENT_ERROR, StartChatStream, StopChatStream } from '../interface.uts'
-import { SseLineParser } from '../core/stream-parser.uts'
+import { ChatStreamListener, StartChatStream, StopChatStream, PollBridgeEvents } from '../interface.uts'
+import { SseParser } from '../core/stream-parser.uts'
+import { payloadEvent, doneEvent, errorEvent } from '../core/bridge-event.uts'
 import { ERR_HTTP_STATUS, ERR_NETWORK } from '../unierror.uts'
-
-/** JSON 字符串转义（事件对象构造用，行为跨目标一致） */
-function jsonEscape(s: string): string {
-    let out = ''
-    for (let i = 0; i < s.length; i++) {
-        const c = s.charAt(i)
-        if (c == '"') {
-            out = out + '\\"'
-        } else if (c == '\\') {
-            out = out + '\\\\'
-        } else if (c == '\n') {
-            out = out + '\\n'
-        } else if (c == '\r') {
-            out = out + '\\r'
-        } else if (c == '\t') {
-            out = out + '\\t'
-        } else {
-            out = out + c
-        }
-    }
-    return out
-}
-
-function payloadEvent(payload: string): UTSJSONObject {
-    const ev = JSON.parseObject('{"type":"' + STREAM_EVENT_PAYLOAD + '","payload":"' + jsonEscape(payload) + '"}')
-    if (ev != null) {
-        return ev
-    }
-    return JSON.parseObject('{"type":"payload","payload":""}') as UTSJSONObject
-}
-
-function doneEvent(): UTSJSONObject {
-    return JSON.parseObject('{"type":"' + STREAM_EVENT_DONE + '"}') as UTSJSONObject
-}
-
-function errorEvent(code: number, message: string): UTSJSONObject {
-    const ev = JSON.parseObject('{"type":"' + STREAM_EVENT_ERROR + '","code":' + code.toString() + ',"message":"' + jsonEscape(message) + '"}')
-    if (ev != null) {
-        return ev
-    }
-    return JSON.parseObject('{"type":"error","code":0,"message":"unknown"}') as UTSJSONObject
-}
 
 class AndroidStreamState {
     id: string
     conn: HttpURLConnection | null = null
     stopped: boolean = false
-    // stopped / conn 在后台线程写入、主线程读取，v0.1 不做 volatile 处理（引用替换，实际影响可忽略）
+    /** 积压的桥事件（后台线程生产、js 线程拉取消费） */
+    events: ConcurrentLinkedQueue<UTSJSONObject> = new ConcurrentLinkedQueue<UTSJSONObject>()
 
     constructor(id: string) {
         this.id = id
@@ -72,20 +40,19 @@ let streamSeq: number = 0
 const streams: Map<string, AndroidStreamState> = new Map<string, AndroidStreamState>()
 const mainHandler: Handler = new Handler(Looper.getMainLooper())
 
-export const startChatStream: StartChatStream = function (options: UTSJSONObject, listener: ChatStreamListener): string {
+export const startChatStream: StartChatStream = function (api: string, headersJson: string | null, body: string, listener: ChatStreamListener): string {
     streamSeq++
     const id = 'android-' + streamSeq.toString()
-    const api = options.getString('api')
-    if (api == null) {
-        listener(errorEvent(ERR_NETWORK, 'options.api 缺失'))
+    if (api.length == 0) {
+        listener(errorEvent(ERR_NETWORK, 'api 参数缺失'))
         return id
     }
-    const body = options.getString('body')
-    if (body == null) {
-        listener(errorEvent(ERR_NETWORK, 'options.body 缺失'))
+    if (body.length == 0) {
+        listener(errorEvent(ERR_NETWORK, 'body 参数缺失'))
         return id
     }
-    const extraHeaders = options.getJSON('headers')
+    // headers 经 JSON 字符串跨边界，UTS 侧还原（桥边界只走可空原语）
+    const extraHeaders = headersJson != null ? JSON.parseObject(headersJson) : null
     const state = new AndroidStreamState(id)
     streams.set(id, state)
     new Thread(() => {
@@ -107,6 +74,36 @@ export const stopChatStream: StopChatStream = function (streamId: string): void 
             }
         }
     }
+}
+
+export const pollBridgeEvents: PollBridgeEvents = function (streamId: string): string {
+    const state = streams.get(streamId)
+    if (state == null) {
+        return ''
+    }
+    let out = ''
+    while (true) {
+        const e = state.events.poll()
+        if (e == null) {
+            break
+        }
+        if (out.length > 0) {
+            out = out + ','
+        }
+        out = out + JSON.stringify(e)
+    }
+    return '{"events":[' + out + ']}'
+}
+
+/** 轻通知：只提醒 js 侧来拉取，不携带数据；丢失由 js 轮询兜底 */
+function notifyJs(listener: ChatStreamListener): void {
+    const notifyEvent = JSON.parseObject('{"type":"notify"}')
+    if (notifyEvent == null) {
+        return
+    }
+    mainHandler.post(() => {
+        listener(notifyEvent as UTSJSONObject)
+    })
 }
 
 function readStream(
@@ -142,12 +139,14 @@ function readStream(
 
         const code = conn.getResponseCode()
         if (code < 200 || code >= 300) {
-            postToMain(listener, errorEvent(ERR_HTTP_STATUS, 'HTTP 状态码异常：' + code.toString()))
+            state.events.add(errorEvent(ERR_HTTP_STATUS, 'HTTP 状态码异常：' + code.toString()))
+            notifyJs(listener)
             return
         }
 
-        const parser = new SseLineParser()
+        const parser = new SseParser()
         const reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), 'UTF-8'))
+        let frameSeq = 0
         while (true) {
             if (state.stopped) {
                 break
@@ -156,35 +155,33 @@ function readStream(
             if (line == null) {
                 break
             }
-            if (line.startsWith('data:')) {
-                let payload = line.substring(5)
-                if (payload.startsWith(' ')) {
-                    payload = payload.substring(1)
+            // readLine 去掉了换行符，补回 '\n' 供分帧器识别事件边界（空行派发完整事件）
+            const frames = parser.feed(line + '\n')
+            for (let i = 0; i < frames.length; i++) {
+                state.events.add(payloadEvent(frames[i]))
+                frameSeq++
+                // 轻通知节流：首帧必发，此后每 30 帧一次
+                if (frameSeq == 1 || frameSeq % 30 == 0) {
+                    notifyJs(listener)
                 }
-                const p = payload
-                postToMain(listener, payloadEvent(p))
             }
-            // 其他 SSE 字段（event: / id: / retry: / 注释行）忽略
         }
         reader.close()
         const rest = parser.flush()
         for (let i = 0; i < rest.length; i++) {
-            postToMain(listener, payloadEvent(rest[i]))
+            state.events.add(payloadEvent(rest[i]))
         }
-        postToMain(listener, doneEvent())
+        state.events.add(doneEvent())
+        notifyJs(listener)
+        console.log('[uts-bridge] stream done, frames=' + frameSeq.toString())
     } catch (e) {
         const em = e.message
         const message = em != null ? em : '连接失败或已中断'
         if (state.stopped) {
-            postToMain(listener, doneEvent())
+            state.events.add(doneEvent())
         } else {
-            postToMain(listener, errorEvent(ERR_NETWORK, '网络请求失败：' + message))
+            state.events.add(errorEvent(ERR_NETWORK, '网络请求失败：' + message))
         }
+        notifyJs(listener)
     }
-}
-
-function postToMain(listener: ChatStreamListener, event: UTSJSONObject): void {
-    mainHandler.post(() => {
-        listener(event)
-    })
 }

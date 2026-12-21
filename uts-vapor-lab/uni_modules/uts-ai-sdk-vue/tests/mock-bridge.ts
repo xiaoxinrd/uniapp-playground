@@ -14,7 +14,7 @@ export class MockChatBridge {
     /** 每次启动流的请求体摘要（调试用） */
     log: Array<string> = []
 
-    start(options: any, listener: (event: any) => void): string {
+    start(api: string, _headersJson: string | null, body: string, listener: (event: any) => void): string {
         this.seq++
         const id = 'mock-' + this.seq.toString()
         const partId = 'mock-part-' + this.seq.toString()
@@ -22,7 +22,7 @@ export class MockChatBridge {
         let trigger = '?'
         let summary = ''
         try {
-            const j = JSON.parse(options.body)
+            const j = JSON.parse(body)
             trigger = j.trigger
             const msgs = Array.isArray(j.messages) ? j.messages : []
             summary = msgs.map((m: any) => m.role.charAt(0) + ':' + m.parts.map((p: any) => p.text).join('').slice(0, 12)).join(' / ')
@@ -33,7 +33,7 @@ export class MockChatBridge {
 
         let userText = ''
         try {
-            const j = JSON.parse(options.body)
+            const j = JSON.parse(body)
             const msgs = Array.isArray(j.messages) ? j.messages : []
             const last = msgs[msgs.length - 1]
             userText = (last.parts || []).map((p: any) => p.text).join('')
@@ -41,9 +41,10 @@ export class MockChatBridge {
             userText = ''
         }
 
-        const reply = 'Mock 回复：已收到 "' + userText + '"，用于双包合约测试验证。'
+        const reply = 'Mock 回复：已收到 "' + userText + '"，用于合约测试验证。'
+        // 原生桥 payload 事件 = 完整 SSE 事件帧（event/data/id/retry），见 utssdk/interface.uts
         const send = (obj: any): void => {
-            listener({ type: 'payload', payload: JSON.stringify(obj) })
+            listener({ type: 'payload', event: 'message', data: JSON.stringify(obj) })
         }
 
         const steps: Array<() => void> = []
@@ -69,5 +70,10 @@ export class MockChatBridge {
 
     stop(_streamId: string): void {
         // mock 流无需真正中断（测试场景不断言 mock 中断的残文长度）
+    }
+
+    pollEvents(_streamId: string): string {
+        // mock 桥走推送通道（listener 直调），拉取通道恒空
+        return '{"events":[]}'
     }
 }

@@ -10,7 +10,10 @@
  */
 import './polyfill'
 import { Chat } from '@ai-sdk/vue'
-import { UniNativeChatTransport, UniTransportBridge } from './uni-chat-transport'
+import type { UIMessage } from 'ai'
+import { UniNativeChatTransport } from './uni-chat-transport'
+import type { UniTransportBridge } from './uni-chat-transport'
+import type { SseProtocolParser } from './sse-protocol'
 
 export interface UseChatOptions {
     /** 服务端端点；传 'mock' 且配合注入 mock bridge 时可离线联调 */
@@ -21,6 +24,8 @@ export interface UseChatOptions {
     headers?: Record<string, string> | null
     /** 额外请求体字段（顶层合并） */
     body?: Record<string, any> | null
+    /** SSE 协议解析器；缺省 = AI SDK v5 UI Message Stream，其他后端协议在此注入（见 sse-protocol.ts） */
+    protocol?: SseProtocolParser | null
     /** 传输桥注入（测试用）；不传使用原生桥 */
     bridge?: UniTransportBridge | null
     /** 错误回调 */
@@ -29,7 +34,7 @@ export interface UseChatOptions {
 
 export interface ChatController {
     /** @ai-sdk 的 Chat 实例（messages/status/error 均为响应式 getter，模板可直接绑定） */
-    chat: Chat
+    chat: Chat<UIMessage>
     sessionId: string
     send: (text: string) => void
     stop: () => void
@@ -42,6 +47,7 @@ export function useChat(options: UseChatOptions): ChatController {
         api: options.api,
         headers: options.headers != null ? options.headers : null,
         body: options.body != null ? options.body : null,
+        protocol: options.protocol != null ? options.protocol : null,
         bridge: options.bridge != null ? options.bridge : null
     })
 
